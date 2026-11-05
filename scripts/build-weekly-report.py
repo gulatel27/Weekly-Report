@@ -30,6 +30,9 @@ ISSUE_ROW_BASE_HEIGHT = 18
 ISSUE_ROW_MAX_HEIGHT = 240
 ISSUE_HIGHLIGHT_COLOR = "FF0000"
 DETAIL_CONTINUATION_PREFIX = "               "
+# Indents that line LLM bullets up under the text after "     . 지원 내용 : ".
+LLM_ITEM_PREFIX = " " * 21
+LLM_SUB_ITEM_PREFIX = " " * 22
 DETAIL_WRAP_UNITS = 120
 DETAIL_SECTION_ORDER = ["지원 내용", "구성", "요청/이슈", "원인", "조치", "기타", "요약"]
 DETAIL_LABEL_PATTERN = re.compile(
@@ -92,7 +95,8 @@ def load_llm_config(config_path: Path | None = None) -> dict | None:
     config["model"] = str(config.get("model") or "gpt-4o-mini")
     config["timeout_seconds"] = int(config.get("timeout_seconds") or 30)
     config["temperature"] = float(config.get("temperature", 0.2))
-    config["max_tokens"] = int(config.get("max_tokens") or 500)
+    # A customer summary is a JSON object of several Korean lines; below ~1000 tokens it gets cut off.
+    config["max_tokens"] = max(int(config.get("max_tokens") or 1500), 1000)
     return config
 
 
@@ -280,8 +284,8 @@ def build_blank_report(template_path: Path):
         if sheet_name not in KEEP_SHEETS:
             del wb[sheet_name]
     ws = wb["DS-2팀"]
-    report_date = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
-    ws["A4"] = f"보고일자 {report_date:%Y-%m-%d}"
+    ws["A4"] = '= "보고일자 " & TEXT(NOW(), "yyyy-mm-dd")'
+    ws["A4"].number_format = "General"
     set_sheet_zoom(ws)
     blank_report_sheet(ws)
     normalize_section_title_numbers(ws)
@@ -712,7 +716,46 @@ def issue_group_date_text(group: dict) -> str:
     return ", ".join(f"{date.month}/{date.day}" for date in dates)
 
 
+def grouped_issue_records_by_customer(issue_records: list[dict]) -> list[dict]:
+    groups = []
+    by_key = {}
+    for record in issue_records:
+        customer = str(record["고객사명"] or "").strip() or "고객사 미기재"
+        key = normalize_issue_key(customer)
+        if key not in by_key:
+            group = {"customer": customer, "engineers": [], "records": []}
+            by_key[key] = group
+            groups.append(group)
+        group = by_key[key]
+        engineer = str(record["엔지니어"] or "").strip() or "담당 미기재"
+        if engineer not in group["engineers"]:
+            group["engineers"].append(engineer)
+        group["records"].append(record)
+    for group in groups:
+        group["records"].sort(key=lambda item: item.get("작업시작일시") or dt.datetime.min)
+        # List engineers in the order they first worked on the customer.
+        group["engineers"] = list(
+            dict.fromkeys(str(record["엔지니어"] or "").strip() or "담당 미기재" for record in group["records"])
+        )
+    return groups
+
+
+def engineer_date_text(group: dict, engineer: str) -> str:
+    records = [
+        record
+        for record in group["records"]
+        if (str(record["엔지니어"] or "").strip() or "담당 미기재") == engineer
+    ]
+    return issue_group_date_text({"records": records})
+
+
 def issue_header_text(group: dict) -> str:
+    if len(group["engineers"]) > 1:
+        parts = []
+        for engineer in group["engineers"]:
+            date_text = engineer_date_text(group, engineer)
+            parts.append(f"{engineer} - {date_text}" if date_text else engineer)
+        return f"- {group['customer']} ({' , '.join(parts)})"
     engineers = ",".join(group["engineers"])
     date_text = issue_group_date_text(group)
     suffix = f" - {date_text}" if date_text else ""
@@ -745,75 +788,151 @@ def truncate_text(value: str, max_chars: int = 1400) -> str:
     return text
 
 
-def build_llm_issue_prompt(group: dict) -> str:
+def truncate_multiline(value: str, max_chars: int) -> str:
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in str(value or "").splitlines()]
+    text = "\n".join(line for line in lines if line and line not in {".", ":"})
+    if len(text) > max_chars:
+        return text[: max_chars - 3].rstrip() + "..."
+    return text
+
+
+LLM_ISSUE_SYSTEM_PROMPT = """너는 DB 기술지원팀의 주간업무보고 '주간 주요 이슈' 작성자다.
+한 고객사에 대해 이번 주 여러 날짜에 기록된 지원건들을 받아, 팀장/임원이 한눈에 읽을 수 있는 보고 문안으로 통합 요약한다.
+
+[작성 원칙]
+1. 사실만 사용: 입력에 없는 내용, 수치, 원인, 결과를 추측해서 만들지 않는다. 명백한 오타만 교정한다(예: mariabackyp -> mariabackup).
+2. 통합: 날짜별로 반복·중복된 기록은 하나로 합치고, 시간 흐름(분석 -> 원인 -> 조치 -> 결과) 순서로 정리한다.
+3. 금주 성과 중심: '차주 계획', '향후 일정' 같은 다음 주 계획은 제외한다. 단, 미완료 후속 조치는 마지막 항목에 '~예정'으로 한 줄만 쓸 수 있다.
+4. 핵심 정보 보존: 버전(MySQL 8.0 -> 8.4), 대수/건수, 데이터 크기, 에러코드, 파라미터명, 진행률(1/15) 같은 구체 정보는 반드시 살린다.
+5. 문체: 보고서 개조식. 명사형 종결(~완료, ~확인, ~진행, ~지원, ~가이드, ~권고, ~예정), 마침표·따옴표·마크다운·번호 없이 쓴다.
+6. 길이: 항목 하나는 한 줄, 70자 안팎(최대 100자). 항목 수는 내용에 따라 2~6개. 내용이 빈약하면 억지로 늘리지 않는다.
+7. 세부 항목(sub): 대상 규모, 진행 현황, 분석 근거처럼 상위 항목을 뒷받침하는 수치·근거가 있을 때만 0~4개 사용한다.
+
+[title 작성]
+- 이번 주 이 고객사 지원을 대표하는 제목 한 줄. 지원내용 필드를 기반으로 하되 여러 건이면 공통 주제로 묶는다.
+- 예: 'MySQL 업그레이드 및 정밀진단', '일본법인 Deadlock 원인분석'
+
+[출력 형식] 아래 JSON 객체 하나만 출력한다.
+{"title": "대표 제목", "items": [{"text": "항목", "sub": ["세부", "..."]}]}"""
+
+LLM_ISSUE_EXAMPLE_INPUT = """고객사: A증권
+담당 엔지니어: 홍길동
+
+[지원건 1]
+일시: 11월 3일
+제품: MySQL Community
+종류: 파견
+지원내용: A증권_MySQL 업그레이드(파견)
+상세내용:
+구성 : Single, Replication
+요청사항 : MySQL8.0 -> MySQL8.4 버전 업그레이드
+: 총 20대 / 8개 서비스(운영+개발)
+: 제일 큰 datasize 약 2T
+조치사항 :
+- 8개 서비스 중 2개 서비스(4대) 신규 서버에 재 설치 및 이관
+: OS(RHEL 7) 버전으로 RHEL 9 버전으로 신규 서버에 재 설치
+- 개발 1개 서비스 업그레이드 완료
+: 작업 계획서, 결과서 작성
+진행 현황
+- 운영 : 0/8 업그레이드 완료
+- 개발 : 3/6 업그레이드 완료
+
+[지원건 2]
+일시: 11월 5일
+제품: MySQL Community
+종류: 지원
+지원내용: A증권 업그레이드 후 slow query 증가 분석
+상세내용:
+이슈사항 or 요청사항 : 개발 업그레이드 서버 slow query 증가
+조치사항 : - 옵티마이저 실행계획 변경 확인, 해당 쿼리 인덱스 힌트 적용 가이드
+차주 계획 : 운영 1차 서비스 업그레이드"""
+
+LLM_ISSUE_EXAMPLE_OUTPUT = json.dumps(
+    {
+        "title": "A증권 MySQL 업그레이드",
+        "items": [
+            {
+                "text": "MySQL 8.0 → 8.4 업그레이드 지원",
+                "sub": [
+                    "대상: 총 20대 / 8개 서비스(운영, 개발), 최대 Data Size 약 2TB",
+                    "8개 서비스 중 2개 서비스(4대)는 RHEL 7 → RHEL 9 신규 서버 재구축 및 데이터 이관 방식으로 진행",
+                ],
+            },
+            {"text": "개발 1개 서비스 추가 업그레이드 완료 및 작업계획서/결과서 작성", "sub": []},
+            {"text": "업그레이드 후 Slow Query 증가 건 실행계획 변경 확인 및 인덱스 힌트 적용 가이드", "sub": []},
+            {"text": "진행 현황", "sub": ["운영: 0/8 서비스 완료", "개발: 3/6 서비스 완료"]},
+        ],
+    },
+    ensure_ascii=False,
+)
+
+
+def build_llm_issue_prompt(group: dict, max_chars_per_record: int = 2500, max_total_chars: int = 12000) -> str:
+    header = [
+        f"고객사: {group['customer']}",
+        f"담당 엔지니어: {', '.join(group['engineers'])}",
+    ]
     records_text = []
     for index, record in enumerate(group["records"], start=1):
         start_at = record.get("작업시작일시")
-        date_text = format_month_day(start_at) if start_at else ""
         records_text.append(
             "\n".join(
                 [
                     f"[지원건 {index}]",
-                    f"일시: {date_text}",
-                    f"고객사: {record.get('고객사명') or ''}",
+                    f"일시: {format_month_day(start_at) if start_at else ''}",
                     f"엔지니어: {record.get('엔지니어') or ''}",
                     f"제품: {record.get('제품명') or ''}",
                     f"종류: {record.get('종류') or ''}",
                     f"지원내용: {truncate_text(extract_support_content(record.get('지원내역') or ''), 350)}",
-                    f"상세내용: {truncate_text(record.get('상세내용') or '', 1400)}",
+                    "상세내용:",
+                    truncate_multiline(record.get("상세내용") or "", max_chars_per_record),
                 ]
             )
         )
-    return "\n\n".join(records_text)
+    body = "\n\n".join(records_text)
+    if len(body) > max_total_chars:
+        body = body[: max_total_chars - 3].rstrip() + "..."
+    return "\n".join(header) + "\n\n" + body
 
 
-def parse_llm_lines(content: str, max_lines: int = 5) -> list[str]:
-    lines = []
-    for raw_line in str(content or "").splitlines():
-        line = raw_line.strip()
-        line = re.sub(r"^\s*[-*ㆍ•]\s*", "", line)
-        line = re.sub(r"^\s*\d+[\.)]\s*", "", line)
-        line = re.sub(r"\s+", " ", line).strip()
-        if not line:
+def clean_llm_text(value) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    text = re.sub(r"^(?:[-*ㆍ•·]|ㄴ|\d+[\.)])\s*", "", text)
+    return text.strip().strip('"').rstrip(".").strip()
+
+
+def parse_llm_issue_json(content: str) -> dict | None:
+    text = str(content or "").strip()
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if not match:
+        return None
+    data = json.loads(match.group(0))
+    title = clean_llm_text(data.get("title"))
+    items = []
+    for raw_item in data.get("items") or []:
+        if isinstance(raw_item, str):
+            raw_item = {"text": raw_item, "sub": []}
+        if not isinstance(raw_item, dict):
             continue
-        if len(line) > 115:
-            line = line[:112].rstrip() + "..."
-        lines.append(line)
-        if len(lines) >= max_lines:
-            break
-    return lines
+        item_text = clean_llm_text(raw_item.get("text"))
+        subs = [clean_llm_text(sub) for sub in raw_item.get("sub") or [] if clean_llm_text(sub)]
+        if item_text:
+            items.append({"text": item_text, "sub": subs})
+    if not title and not items:
+        return None
+    return {"title": title, "items": items}
 
 
-def call_openai_chat(config: dict, prompt: str) -> str:
+def call_openai_chat(config: dict, messages: list[dict], json_mode: bool = False) -> str:
     url = f"{config['base_url']}/chat/completions"
     payload = {
         "model": config["model"],
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "너는 한국어 주간업무보고 작성 보조자다. "
-                    "입력된 기술지원 상세내용을 임원 보고용으로 짧고 명확하게 정리한다. "
-                    "사실을 추가로 꾸며내지 말고 입력에 있는 내용만 사용한다."
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    "아래 지원건을 주간 주요 이슈에 들어갈 내용으로 요약해줘.\n"
-                    "출력 규칙:\n"
-                    "- 한국어로 작성\n"
-                    "- 줄마다 하나의 문장 또는 항목\n"
-                    "- 최대 4줄\n"
-                    "- 마크다운, 번호, 따옴표 없이 출력\n"
-                    "- 가능한 라벨은 '지원 내용 :', '구성 :', '요청/이슈 :', '조치 :'만 사용\n\n"
-                    f"{prompt}"
-                ),
-            },
-        ],
+        "messages": messages,
         "temperature": config["temperature"],
         "max_tokens": config["max_tokens"],
     }
+    if json_mode and config.get("json_mode", True):
+        payload["response_format"] = {"type": "json_object"}
     request = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -885,17 +1004,39 @@ def describe_llm_error(error: Exception) -> str:
     return type(error).__name__
 
 
-def llm_issue_detail_lines(group: dict, llm_config: dict | None) -> list[str] | None:
+def llm_issue_summary(group: dict, llm_config: dict | None) -> dict | None:
     if not llm_config or llm_config.get("_disabled_after_error"):
         return None
+    messages = [
+        {"role": "system", "content": LLM_ISSUE_SYSTEM_PROMPT},
+        {"role": "user", "content": LLM_ISSUE_EXAMPLE_INPUT},
+        {"role": "assistant", "content": LLM_ISSUE_EXAMPLE_OUTPUT},
+        {"role": "user", "content": build_llm_issue_prompt(group)},
+    ]
     try:
-        content = call_openai_chat(llm_config, build_llm_issue_prompt(group))
-        lines = parse_llm_lines(content)
-        return lines or None
+        content = call_openai_chat(llm_config, messages, json_mode=True)
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, KeyError, ValueError, json.JSONDecodeError) as error:
         log(f"LLM 요약 실패. 이번 실행에서는 상세내용 기반 출력으로 전환합니다: {describe_llm_error(error)}")
         llm_config["_disabled_after_error"] = True
         return None
+    try:
+        summary = parse_llm_issue_json(content)
+    except (json.JSONDecodeError, AttributeError, TypeError) as error:
+        summary = None
+        log(f"LLM 응답 해석 실패({type(error).__name__}): {group['customer']}")
+    if summary is None:
+        log(f"LLM 응답이 비어 있거나 형식이 달라 상세내용 기반 출력 사용: {group['customer']}")
+    return summary
+
+
+def llm_issue_output_lines(group: dict, summary: dict) -> list[tuple[str, bool]]:
+    """Render an LLM summary as (text, highlight) rows in the report's issue layout."""
+    title = summary["title"] or extract_support_content(group["records"][0]["지원내역"])
+    lines = [(f"     . 지원 내용 : {title}", False)]
+    for item in summary["items"]:
+        lines.append((f"{LLM_ITEM_PREFIX}{item['text']}", True))
+        lines.extend((f"{LLM_SUB_ITEM_PREFIX}ㄴ {sub}", True) for sub in item["sub"])
+    return lines
 
 
 def classify_time(start_at: dt.datetime) -> str:
@@ -1269,14 +1410,18 @@ def write_issue_rows(
     else:
         output_lines.append(("", False, False))
 
-    for group in grouped_issue_records(issue_records):
+    # LLM mode merges each customer's records into one summary; local mode keeps per-content groups.
+    groups = grouped_issue_records_by_customer(issue_records) if llm_config else grouped_issue_records(issue_records)
+    for group in groups:
         engineers = ",".join(group["engineers"])
         output_lines.append((issue_header_text(group), True, False))
-        detail_lines = llm_issue_detail_lines(group, llm_config)
-        used_local_summary = detail_lines is None
-        if detail_lines is None:
-            detail_lines = grouped_detail_lines(group["records"])
-        if used_local_summary and llm_config and llm_config.get("_disabled_after_error"):
+        summary = llm_issue_summary(group, llm_config)
+        if summary is not None:
+            output_lines.extend((text, False, highlight) for text, highlight in llm_issue_output_lines(group, summary))
+            output_lines.append(("", False, False))
+            continue
+        detail_lines = grouped_detail_lines(group["records"])
+        if llm_config and llm_config.get("_disabled_after_error"):
             log(f"LLM 실패 후 상세내용 기반 출력 사용: {group['customer']} ({engineers})")
             for line in detail_lines:
                 log(f"  - {line}")
@@ -1431,6 +1576,8 @@ def populate_report(wb, records: list[dict]) -> dict:
     # Keep counts numeric; preformat prose and blank editing cells as text.
     for row in ws.iter_rows():
         for cell in row:
+            if cell.data_type == "f":
+                continue
             if cell.value is None or isinstance(cell.value, str):
                 cell.number_format = "@"
                 if isinstance(cell.value, str):

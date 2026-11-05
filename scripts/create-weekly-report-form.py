@@ -192,8 +192,8 @@ def build_form(template_path: Path, output_path: Path) -> Path:
             del wb[sheet_name]
 
     for sheet_name in KEEP_SHEETS:
-        report_date = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
-        wb[sheet_name]["A4"] = f"보고일자 {report_date:%Y-%m-%d}"
+        wb[sheet_name]["A4"] = '= "보고일자 " & TEXT(NOW(), "yyyy-mm-dd")'
+        wb[sheet_name]["A4"].number_format = "General"
         set_sheet_zoom(wb[sheet_name])
         blank_report_sheet(wb[sheet_name])
         normalize_section_title_numbers(wb[sheet_name])
