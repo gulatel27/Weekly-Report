@@ -1,5 +1,6 @@
 import argparse
 import copy
+import difflib
 import datetime as dt
 import json
 import os
@@ -489,7 +490,33 @@ def tidy_item_text(text: str) -> str:
     return text + ")" * missing if missing > 0 else text
 
 
-def local_issue_items(records: list[dict], seen: set[str]) -> list[tuple[int, str]]:
+TITLE_TRAILING_WORDS = re.compile(r"(요청|지원|수행|진행|확인|완료|작성|검토|회신|문의|에대한|관련|작업)+$")
+
+
+def compact_title_key(text: str) -> str:
+    key = re.sub(r"[\s()\[\]_.,\-·:/]", "", str(text or "").lower())
+    return TITLE_TRAILING_WORDS.sub("", key) or key
+
+
+def is_title_duplicate(text: str, titles) -> bool:
+    """True when an item only restates the issue title (e.g. title + '수행', or a shorter part of it)."""
+    item_key = compact_title_key(text)
+    if not item_key:
+        return False
+    for title in titles:
+        title_key = compact_title_key(title)
+        if not title_key:
+            continue
+        if item_key == title_key or item_key in title_key:
+            return True
+        if title_key in item_key and len(item_key) <= len(title_key) * 1.3:
+            return True
+        if difflib.SequenceMatcher(None, item_key, title_key).ratio() >= 0.85:
+            return True
+    return False
+
+
+def local_issue_items(records: list[dict], seen: set[str], titles=()) -> list[tuple[int, str]]:
     """Convert Rockpaper 상세내용 text into (level, text) items without an LLM.
 
     level 0 is rendered as '·' and level 1 as 'ㄴ'. Labels such as 구성/요청사항/조치사항
@@ -533,7 +560,7 @@ def local_issue_items(records: list[dict], seen: set[str]) -> list[tuple[int, st
             if not text or text.upper() in NA_VALUES:
                 continue
             key = normalize_issue_key(text)
-            if key in seen:
+            if key in seen or is_title_duplicate(text, titles):
                 continue
             seen.add(key)
 
@@ -654,27 +681,34 @@ def build_llm_issue_prompt(group: dict) -> str:
     return "\n\n".join(records_text)
 
 
+# Header/configuration facts the LLM sometimes repeats; the report header already shows them.
+LLM_EXCLUDED_LABEL_PATTERN = re.compile(
+    r"^(지원\s*내용|구성|담당(\s*엔지니어)?|엔지니어|지원\s*(기간|일시|일자)|작업\s*일시|일시)\s*[:：]"
+)
+
+
 def clean_llm_text(value) -> str:
     _, text = strip_item_markers(re.sub(r"\s+", " ", str(value or "")).strip())
     text = re.sub(r"\*\*|__", "", text)
     return tidy_item_text(text.strip().strip('"'))
 
 
-def parse_llm_issue_json(content: str, seen: set[str], max_items: int = LLM_MAX_ITEMS) -> dict | None:
+def parse_llm_issue_json(content: str, seen: set[str], titles=(), max_items: int = LLM_MAX_ITEMS) -> dict | None:
     """Parse {"title", "items": [{"text", "sub": []}]} into a title and (level, text) items."""
     match = re.search(r"\{.*\}", str(content or ""), re.DOTALL)
     if not match:
         return None
     data = json.loads(match.group(0))
     title = clean_issue_title(clean_llm_text(data.get("title")))
+    titles = [*titles, title] if title else list(titles)
     items: list[tuple[int, str]] = []
 
     def add(level: int, value) -> bool:
         text = clean_llm_text(value)
-        if not text or text.upper() in NA_VALUES or re.match(r"^지원\s*내용\s*[:：]", text):
+        if not text or text.upper() in NA_VALUES or LLM_EXCLUDED_LABEL_PATTERN.match(text):
             return False
         key = normalize_issue_key(text)
-        if key in seen or (title and key == normalize_issue_key(title)):
+        if key in seen or is_title_duplicate(text, titles):
             return False
         seen.add(key)
         items.append((level, text))
@@ -687,11 +721,11 @@ def parse_llm_issue_json(content: str, seen: set[str], max_items: int = LLM_MAX_
             raw_item = {"text": raw_item, "sub": []}
         if not isinstance(raw_item, dict):
             continue
-        if not add(0, raw_item.get("text")):
-            continue
+        # When the parent only repeats the title, keep its details as top-level items.
+        dropped_parent = not add(0, raw_item.get("text"))
         subs = raw_item.get("sub") or []
         for sub in subs if isinstance(subs, list) else [subs]:
-            add(1, sub)
+            add(0 if dropped_parent else 1, sub)
     if not items:
         return None
     return {"title": title, "items": items}
@@ -704,13 +738,16 @@ LLM_ISSUE_SYSTEM_PROMPT = """너는 DB 기술지원팀(DS-2팀) 주간업무보�
 [작성 원칙]
 1. 사실만 사용: 입력에 없는 내용, 수치, 원인, 결과를 추측해서 만들지 않는다. 명백한 오타만 교정한다(예: swpa -> swap).
 2. 통합: 날짜·엔지니어별로 중복된 기록은 하나로 합치고, 요청/현상 -> 원인/조치 -> 결과 -> 후속 일정 순서로 정리한다.
-3. 핵심 정보 보존: 버전, 대수/건수, 데이터 크기, 에러코드, 파라미터명과 값, 계정명, 진행률(13/15), 일정 날짜는 그대로 살린다. 버전·값 변경은 '→'로 쓴다.
-4. 후속 일정(운영 작업일, 재지원 예정 등)이 있으면 마지막 항목에 '~ 예정'으로 쓴다.
-5. 제외: 지원내용 제목과 같은 문장, 단순 구성 정보(Single, Master-Slave, 3EA 등), N/A, 라벨(구성/요청사항/조치사항/기타 특이사항).
-6. SQL 문장은 그대로 옮기지 않고 의미로 쓴다(GRANT PROCESS ON *.* ... -> PROCESS 권한 부여).
-7. 문체: 보고서 개조식, 명사형 종결(~ 수행, ~ 확인, ~ 지원, ~ 전달, ~ 완료, ~ 권고, ~ 예정). 마침표·따옴표·마크다운·번호 없이 쓴다.
-8. 길이: items는 2~8개, 항목 하나는 한 가지 사실로 한 줄(최대 100자 안팎). 내용이 빈약하면 억지로 늘리지 않는다.
-9. sub: 바로 위 항목을 뒷받침하는 대상 규모, 진행 현황, 원인 근거, 세부 조치, 일정이 있을 때만 0~4개 쓴다.
+3. 핵심 정보 보존: 버전, 대수/건수, 데이터 크기, 에러코드, 파라미터명과 값, 계정명, 일정 날짜는 그대로 살린다.
+   버전·설정값 변경은 반드시 'A → B'로 쓴다('A에서 B로' 금지). 예: MySQL 8.0 → 8.4, expire_logs_days 3 → 8
+4. 진행 현황·진행률(예: 운영 13/15, 개발 10/12)이 입력에 있으면 반드시 '진행 현황' 항목과 sub로 넣는다. 완료된 작업 실적도 빠뜨리지 않는다.
+5. 후속 일정(운영 작업일, 재지원 예정 등)이 있으면 마지막 항목에 '~ 예정'으로 쓴다.
+6. 제외: 지원내용 제목을 되풀이하는 문장(예: '~ 지원 요청', '~ 수행'만 붙인 문장), 구성 정보(Single, Master-Slave, 13EA, Active-Standby 등),
+   보고서 머리줄에 이미 있는 작업 날짜·엔지니어 이름(예: '11월 23일 및 25일에 걸쳐 수행'), N/A, 라벨(구성/요청사항/조치사항/기타 특이사항).
+7. SQL 문장은 그대로 옮기지 않고 의미로 쓴다(GRANT PROCESS ON *.* ... -> PROCESS 권한 부여).
+8. 문체: 보고서 개조식, 명사형 종결(~ 수행, ~ 확인, ~ 지원, ~ 전달, ~ 완료, ~ 권고, ~ 예정). 마침표·따옴표·마크다운·번호 없이 쓴다.
+9. 길이: items는 2~8개, 항목 하나는 한 가지 사실로 한 줄(최대 100자 안팎). 내용이 빈약하면 억지로 늘리지 않는다.
+10. sub: 바로 위 항목을 뒷받침하는 대상 규모, 진행 현황, 원인 근거, 세부 조치, 일정이 있을 때만 0~4개 쓴다.
 
 [title]
 - 지원내용 값을 거의 그대로 쓴다. '(파견)'과 '고객사_제품'의 밑줄만 정리하고 명백한 오타만 교정한다.
@@ -739,6 +776,44 @@ LLM_ISSUE_EXAMPLE_INPUT = """보고서 제목(지원 내용): KT BOM-ADMIN MySQL
   실제 master쪽 binlog를 확인해보면 failover 후 다음 binlog파일에서 rollback을 수행했음
   rollback 포지션을 확인 후 repl서버에서 해당 값으로 설정 후 동기화 정상적으로 가져온 것 확인
 기타 특이사항 : N/A"""
+
+LLM_ISSUE_EXAMPLE_INPUT_2 = """보고서 제목(지원 내용): A증권 MySQL 업그레이드
+
+[지원건 1]
+일시: 11월 3일
+고객사: A증권
+엔지니어: 홍길동
+제품: MySQL Community
+종류: 파견
+지원내용: A증권_MySQL 업그레이드(파견)
+상세내용:
+A증권_MySQL 업그레이드(파견)
+구성 :
+    Single, Replication
+요청사항 :
+    MySQL8.0 -> MySQL8.4 버전 업그레이드
+    : 총 20대 / 8개 서비스(운영+개발)
+    : 제일 큰 datasize 약 2T
+조치사항 :
+    - 운영서버 expire_logs_days 3 -> 8 설정변경
+    - 11월 08일(토) 3개 운영 서비스 업그레이드 작업 예정
+    - 11월 1주차에 2개 운영 서비스 업그레이드 완료
+    진행 현황
+    - 운영 : 2/8 업그레이드 완료
+    - 개발 : 5/6 업그레이드 완료"""
+
+LLM_ISSUE_EXAMPLE_OUTPUT_2 = json.dumps(
+    {
+        "title": "A증권 MySQL 업그레이드",
+        "items": [
+            {"text": "MySQL 8.0 → 8.4 업그레이드 지원", "sub": ["대상: 총 20대 / 8개 서비스(운영/개발), 최대 Data Size 약 2TB"]},
+            {"text": "운영 서버 expire_logs_days 설정 변경(3 → 8)", "sub": []},
+            {"text": "업그레이드 일정", "sub": ["11월 1주차 운영 서비스 2개 업그레이드 완료", "11/08(토) 운영 서비스 3개 업그레이드 예정"]},
+            {"text": "진행 현황", "sub": ["운영: 2/8 서비스 완료", "개발: 5/6 서비스 완료"]},
+        ],
+    },
+    ensure_ascii=False,
+)
 
 LLM_ISSUE_EXAMPLE_OUTPUT = json.dumps(
     {
@@ -838,13 +913,15 @@ def describe_llm_error(error: Exception) -> str:
     return type(error).__name__
 
 
-def llm_issue_summary(group: dict, llm_config: dict | None, seen: set[str]) -> dict | None:
+def llm_issue_summary(group: dict, llm_config: dict | None, seen: set[str], titles=()) -> dict | None:
     if not llm_config or llm_config.get("_disabled_after_error"):
         return None
     messages = [
         {"role": "system", "content": LLM_ISSUE_SYSTEM_PROMPT},
         {"role": "user", "content": LLM_ISSUE_EXAMPLE_INPUT},
         {"role": "assistant", "content": LLM_ISSUE_EXAMPLE_OUTPUT},
+        {"role": "user", "content": LLM_ISSUE_EXAMPLE_INPUT_2},
+        {"role": "assistant", "content": LLM_ISSUE_EXAMPLE_OUTPUT_2},
         {"role": "user", "content": build_llm_issue_prompt(group)},
     ]
     try:
@@ -854,12 +931,12 @@ def llm_issue_summary(group: dict, llm_config: dict | None, seen: set[str]) -> d
         llm_config["_disabled_after_error"] = True
         return None
     try:
-        summary = parse_llm_issue_json(content, set(seen))
+        summary = parse_llm_issue_json(content, set(seen), titles)
     except (json.JSONDecodeError, AttributeError, TypeError) as error:
         summary = None
         log(f"LLM 응답 해석 실패({type(error).__name__}): {group['customer']}")
     if summary is None:
-        log(f"LLM 응답이 비어 있거나 형식이 달라 상세내용 기반 출력 사용: {group['customer']}")
+        log(f"LLM 응답에 제목 외 항목이 없거나 형식이 달라 상세내용 기반 출력 사용: {group['customer']}")
     return summary
 
 
@@ -1237,12 +1314,12 @@ def write_issue_rows(
     for group in grouped_issue_records(issue_records):
         title, raw_titles = issue_group_title(group["records"])
         seen = {normalize_issue_key(value) for value in [title, *raw_titles]}
-        summary = llm_issue_summary(group, llm_config, seen)
+        summary = llm_issue_summary(group, llm_config, seen, [title, *raw_titles])
         if summary is not None:
             title = summary["title"] or title
             items = summary["items"]
         else:
-            items = local_issue_items(group["records"], seen)
+            items = local_issue_items(group["records"], seen, [title, *raw_titles])
             if llm_config and llm_config.get("_disabled_after_error"):
                 log(f"LLM 실패 후 상세내용 기반 출력 사용: {group['customer']} ({', '.join(group['engineers'])})")
         output_lines.append((issue_header_text(group), True, False))
