@@ -69,9 +69,10 @@ copy config\llm.example.json config\llm.local.json
   "api_key": "YOUR_API_KEY_HERE",
   "model": "gpt-4o-mini",
   "base_url": "https://api.openai.com/v1",
-  "timeout_seconds": 30,
+  "timeout_seconds": 60,
   "temperature": 0.2,
-  "max_tokens": 500
+  "max_tokens": 1500,
+  "json_mode": true
 }
 ```
 

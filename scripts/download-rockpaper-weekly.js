@@ -4,7 +4,7 @@ const { chromium } = require("playwright");
 const ExcelJS = require("exceljs");
 
 const ROCKPAPER_URL = process.env.ROCKPAPER_URL || "https://rockpaper.rockplace.com/";
-const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || "D:\\Downloads";
+const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || path.resolve(__dirname, "..", "downloads");
 const DEPARTMENT = process.env.ROCKPAPER_DEPARTMENT || "DS G";
 const PROFILE_DIR =
   process.env.ROCKPAPER_PROFILE_DIR ||

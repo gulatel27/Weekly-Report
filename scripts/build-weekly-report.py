@@ -20,7 +20,7 @@ TEMPLATE_GLOB = "락플레이스-지원부문_주간보고_*.xlsx"
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 TEMPLATE_DIR = PROJECT_DIR / "Template"
 OUTPUTS_DIR = PROJECT_DIR / "outputs"
-DOWNLOADS_DIR = Path(os.environ.get("DOWNLOAD_DIR") or "D:/Downloads")
+DOWNLOADS_DIR = Path(os.environ.get("DOWNLOAD_DIR") or PROJECT_DIR / "downloads")
 DEFAULT_LLM_CONFIG = Path("config/llm.local.json")
 TIME_LABELS = ["주간", "야간", "심야", "휴일", "총합계"]
 KIND_LABELS = ["설치", "지원", "점검", "Presales", "파견"]
@@ -28,15 +28,24 @@ LLM_USAGE_TOTALS = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "
 ISSUE_ROW_WRAP_UNITS = 190
 ISSUE_ROW_BASE_HEIGHT = 18
 ISSUE_ROW_MAX_HEIGHT = 240
-ISSUE_HIGHLIGHT_COLOR = "FF0000"
-DETAIL_CONTINUATION_PREFIX = "               "
-# Indents that line LLM bullets up under the text after "     . 지원 내용 : ".
-LLM_ITEM_PREFIX = " " * 21
-LLM_SUB_ITEM_PREFIX = " " * 22
-DETAIL_WRAP_UNITS = 120
-DETAIL_SECTION_ORDER = ["지원 내용", "구성", "요청/이슈", "원인", "조치", "기타", "요약"]
-DETAIL_LABEL_PATTERN = re.compile(
-    r"^(지원\s*내용|구성|요청/이슈|요청사항|원인|조치|조치사항|기타|요약)\s*[:：]\s*(.*)$"
+ISSUE_HIGHLIGHT_COLOR = "FFFF0000"
+# 주간 주요 이슈 출력 형식 (Template 최종본 DS-2팀 시트 기준)
+#   - 고객사 (엔지니어) - 11/28
+#        . 지원 내용 : 지원내용 제목
+#                        · 주요 항목            (빨간색)
+#                          ㄴ 하위 항목         (빨간색)
+ISSUE_TITLE_PREFIX = "     . 지원 내용 : "
+ISSUE_ITEM_PREFIX = " " * 21 + "· "
+ISSUE_SUBITEM_PREFIX = " " * 23 + "ㄴ "
+ISSUE_DISPATCH_DATE_TEXT = "상주지원"
+LLM_MAX_ITEMS = 10
+SKIPPED_DETAIL_SECTIONS = {"구성"}
+NA_VALUES = {"N/A", "NA", "NO", "NONE", "없음", "-"}
+SUB_ITEM_MARKERS = {":", "：", "ㄴ", "└"}
+ITEM_MARKER_PATTERN = re.compile(r"^([-–>•·ㆍ*:：ㄴ└]|\.(?=[\s-])|\d+[.)](?=\s))\s*")
+SQL_LINE_PATTERN = re.compile(
+    r"^(GRANT|REVOKE|SELECT|SET|ALTER|CREATE|DROP|UPDATE|INSERT|DELETE|SHOW|CHANGE|START|STOP|RESET|FLUSH)\s",
+    re.IGNORECASE,
 )
 
 
@@ -93,9 +102,9 @@ def load_llm_config(config_path: Path | None = None) -> dict | None:
     config["provider"] = provider
     config["base_url"] = str(config.get("base_url") or "https://api.openai.com/v1").rstrip("/")
     config["model"] = str(config.get("model") or "gpt-4o-mini")
-    config["timeout_seconds"] = int(config.get("timeout_seconds") or 30)
+    config["timeout_seconds"] = int(config.get("timeout_seconds") or 60)
     config["temperature"] = float(config.get("temperature", 0.2))
-    # A customer summary is a JSON object of several Korean lines; below ~1000 tokens it gets cut off.
+    # A JSON summary of several Korean lines gets cut off below ~1000 tokens.
     config["max_tokens"] = max(int(config.get("max_tokens") or 1500), 1000)
     return config
 
@@ -381,6 +390,8 @@ def extract_kind(text: str) -> str | None:
     if not match:
         return None
     raw = match.group(1).strip()
+    if raw == "미팅":
+        return "지원"
     for label in KIND_LABELS:
         if raw.lower() == label.lower():
             return label
@@ -411,62 +422,8 @@ def extract_detail_content(text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def summarize_detail(detail: str, fallback: str = "", max_lines: int = 4) -> list[str]:
-    source = detail or fallback or ""
-    cleaned_lines = []
-    seen = set()
-    skip_exact = {
-        "구성",
-        "구성:",
-        "지원내용",
-        "지원내용:",
-        "이슈사항 or 요청사항",
-        "이슈사항 or 요청사항:",
-        "요청사항",
-        "요청사항:",
-        "원인",
-        "원인:",
-        "조치사항",
-        "조치사항:",
-        "기타 특이사항",
-        "기타 특이사항:",
-    }
-    for raw_line in str(source).splitlines():
-        line = raw_line.strip()
-        line = re.sub(r"^[#\-\*\s]+", "", line)
-        line = re.sub(r"\s+", " ", line).strip()
-        normalized_label = re.sub(r"\s+", "", line).rstrip(":：")
-        if not line or line in skip_exact or line.upper() in {"N/A", "NA", "NO"}:
-            continue
-        if normalized_label in {re.sub(r"\s+", "", item).rstrip(":：") for item in skip_exact}:
-            continue
-        if re.fullmatch(r"[가-힣A-Za-z0-9 /_-]{1,30}\s*[:：]", line):
-            continue
-        if len(line) > 115:
-            line = line[:112].rstrip() + "..."
-        key = line.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        cleaned_lines.append(line)
-        if len(cleaned_lines) >= max_lines:
-            break
-    return cleaned_lines or ([fallback] if fallback else [])
-
-
 def normalize_issue_key(value) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip()).lower()
-
-
-def clean_issue_text(raw_line: str) -> str:
-    line = raw_line.strip()
-    line = re.sub(r"^[#\-\*\s]+", "", line)
-    line = re.sub(r"\s+", " ", line).strip()
-    return line
-
-
-def is_meaningful_issue_text(line: str) -> bool:
-    return bool(str(line or "").strip())
 
 
 def detail_label(raw_label: str) -> str | None:
@@ -489,182 +446,116 @@ def detail_label(raw_label: str) -> str | None:
     return aliases.get(normalized)
 
 
-def parse_detail_sections(detail: str) -> dict[str, list[str]]:
-    sections: dict[str, list[str]] = {"개요": []}
-    current = "개요"
-    for raw_line in str(detail or "").splitlines():
-        line = clean_issue_text(raw_line)
-        if not line:
-            continue
-        match = re.match(r"^(.{1,30}?)[\s]*[:：]\s*(.*)$", line)
-        if match:
-            label = detail_label(match.group(1))
-            if label:
-                current = label
-                sections.setdefault(current, [])
-                rest = clean_issue_text(match.group(2))
-                if is_meaningful_issue_text(rest):
-                    sections[current].append(rest)
-                continue
-        if is_meaningful_issue_text(line):
-            sections.setdefault(current, []).append(line)
+def clean_issue_title(title: str) -> str:
+    """'키움증권_MySQL 업그레이드(파견)' -> '키움증권 MySQL 업그레이드'"""
+    text = re.sub(r"\s*\(\s*파견\s*\)\s*", " ", str(title or ""))
+    text = re.sub(r"(?<=[가-힣])_(?=\S)", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
-    for label, lines in list(sections.items()):
-        deduped = []
-        seen = set()
-        for line in lines:
-            key = normalize_issue_key(line)
+
+def issue_group_title(records: list[dict]) -> tuple[str, list[str]]:
+    """Return the cleaned group title and the raw titles used for de-duplication."""
+    raw_titles = []
+    titles = []
+    for record in records:
+        raw = extract_support_content(record["지원내역"])
+        if not raw:
+            continue
+        raw_titles.append(raw)
+        title = clean_issue_title(raw)
+        if title and title not in titles:
+            titles.append(title)
+    return " / ".join(titles) or "지원 내역", raw_titles
+
+
+def strip_item_markers(text: str) -> tuple[str | None, str]:
+    """Remove leading bullet markers such as '-', '>', ':', '.', '1.' and return the first marker."""
+    first_marker = None
+    while True:
+        match = ITEM_MARKER_PATTERN.match(text)
+        if not match:
+            break
+        if first_marker is None:
+            first_marker = match.group(1)
+        text = text[match.end():]
+    return first_marker, text.strip()
+
+
+def tidy_item_text(text: str) -> str:
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    text = re.sub(r"\s*-{1,2}>\s*", " → ", text)
+    text = re.sub(r"(?<!\.)\.$", "", text).rstrip()
+    missing = text.count("(") - text.count(")")
+    return text + ")" * missing if missing > 0 else text
+
+
+def local_issue_items(records: list[dict], seen: set[str]) -> list[tuple[int, str]]:
+    """Convert Rockpaper 상세내용 text into (level, text) items without an LLM.
+
+    level 0 is rendered as '·' and level 1 as 'ㄴ'. Labels such as 구성/요청사항/조치사항
+    are removed, 구성 values and N/A are dropped, and lines equal to the title are skipped.
+    """
+    items: list[tuple[int, str]] = []
+    for record in records:
+        raw_lines = [line for line in str(record.get("상세내용") or "").splitlines() if line.strip()]
+        # Rockpaper editor style: first line ' : ...', following lines '    . ...'
+        frame_style = bool(raw_lines) and bool(re.match(r"^\s*[:：](\s|$)", raw_lines[0])) and any(
+            re.match(r"^\s*\.(\s|$)", line) for line in raw_lines[1:]
+        )
+        section = None
+        has_top = False
+        top_marker = None
+        heading_open = False
+        for raw_line in raw_lines:
+            line = re.sub(r"\s+", " ", raw_line).strip()
+            if frame_style:
+                line = re.sub(r"^[:：.](\s+|$)", "", line)
+            line = re.sub(r"^#+\s*", "", line)
+            marker, text = strip_item_markers(line)
+            if not text or re.fullmatch(r"\[[^\]]*\]", text):
+                continue
+
+            label_match = re.match(r"^(.{1,30}?)\s*[:：]\s*(.*)$", text)
+            if label_match and detail_label(label_match.group(1)):
+                new_section = detail_label(label_match.group(1))
+                if new_section != section:
+                    heading_open = False
+                section = new_section
+                marker, text = strip_item_markers(label_match.group(2))
+                if not text:
+                    continue
+            elif label_match and not label_match.group(2).strip():
+                continue  # bare sub-heading such as '작업 내용 :'
+            if section in SKIPPED_DETAIL_SECTIONS:
+                continue
+
+            text = tidy_item_text(text)
+            if not text or text.upper() in NA_VALUES:
+                continue
+            key = normalize_issue_key(text)
             if key in seen:
                 continue
             seen.add(key)
-            deduped.append(line)
-        sections[label] = deduped
-    return sections
 
-
-def shorten_issue_text(value: str, max_chars: int | None = None) -> str:
-    text = clean_issue_text(value)
-    if max_chars is not None and len(text) > max_chars:
-        text = text[: max_chars - 3].rstrip() + "..."
-    return text
-
-
-def compact_issue_values(values: list[str], max_items: int = 2, max_chars: int | None = None) -> str:
-    selected = []
-    for value in values:
-        text = shorten_issue_text(value, max_chars=max_chars)
-        if not is_meaningful_issue_text(text):
-            continue
-        selected.append(text)
-        if len(selected) >= max_items:
-            break
-    if not selected:
-        return ""
-
-    compacted = " / ".join(selected)
-    if max_chars is not None and len(compacted) > max_chars:
-        compacted = compacted[: max_chars - 3].rstrip() + "..."
-    return compacted
-
-
-def issue_detail_lines(record: dict, max_lines: int | None = None) -> list[str]:
-    support = extract_support_content(record["지원내역"])
-    sections = parse_detail_sections(record["상세내용"])
-    lines = []
-
-    if support:
-        lines.append(f"지원 내용 : {shorten_issue_text(support)}")
-
-    def append_section_values(label: str, values: list[str]) -> None:
-        cleaned_values = []
-        for value in values:
-            text = shorten_issue_text(value)
-            if is_meaningful_issue_text(text):
-                cleaned_values.append(text)
-        if not cleaned_values:
-            return
-        lines.append(f"{label} : {cleaned_values[0]}")
-        lines.extend(f"{DETAIL_CONTINUATION_PREFIX}{text}" for text in cleaned_values[1:])
-
-    append_section_values("지원 내용", sections.get("지원 내용", []))
-    append_section_values("지원 내용", sections.get("개요", []))
-
-    for label in ("구성", "요청/이슈", "원인", "조치", "기타"):
-        append_section_values(label, sections.get(label, []))
-
-    # Deduplicate only within each section in grouped_detail_lines.
-    if lines:
-        return lines
-
-    detail = str(record.get("상세내용") or "").strip()
-    fallback_lines = [line.strip() for line in detail.splitlines() if line.strip()]
-    return fallback_lines or ([support] if support else [])
-
-
-def wrap_detail_value(value: str, max_units: int = DETAIL_WRAP_UNITS) -> list[str]:
-    text = str(value or "").strip()
-    if not text:
-        return []
-    if issue_text_units(text) <= max_units:
-        return [text]
-
-    chunks = []
-    current = ""
-    for token in re.findall(r"\s+|[^\s]+", text):
-        candidate = current + token
-        if current and issue_text_units(candidate.rstrip()) > max_units:
-            chunks.append(current.rstrip())
-            current = token.lstrip()
-        else:
-            current = candidate
-    if current.strip():
-        chunks.append(current.strip())
-
-    result = []
-    for chunk in chunks:
-        while issue_text_units(chunk) > max_units:
-            cut = 0
-            units = 0
-            for index, char in enumerate(chunk):
-                next_units = 2 if ord(char) > 127 else 1
-                if units + next_units > max_units:
-                    break
-                units += next_units
-                cut = index + 1
-            if not cut:
-                break
-            result.append(chunk[:cut].rstrip())
-            chunk = chunk[cut:].lstrip()
-        if chunk:
-            result.append(chunk)
-    return result
-
-
-def grouped_detail_lines(records: list[dict]) -> list[str]:
-    values_by_section = {label: [] for label in DETAIL_SECTION_ORDER}
-    seen_by_section = {label: set() for label in DETAIL_SECTION_ORDER}
-
-    for record in records:
-        current_section = "기타"
-        for raw_line in issue_detail_lines(record, max_lines=None):
-            line = str(raw_line or "")
-            if line.startswith(DETAIL_CONTINUATION_PREFIX):
-                section = current_section
-                value = line[len(DETAIL_CONTINUATION_PREFIX):].strip()
-            else:
-                match = DETAIL_LABEL_PATTERN.match(line.strip())
-                if match:
-                    section = match.group(1).replace("요청사항", "요청/이슈").replace("조치사항", "조치")
-                    section = re.sub(r"\s+", " ", section).strip()
-                    value = match.group(2).strip()
-                    current_section = section
-                else:
-                    section = current_section or "기타"
-                    value = line.strip()
-
-            if section not in values_by_section:
-                section = "기타"
-            if not is_meaningful_issue_text(value):
+            if items and items[-1][1].endswith(","):
+                items[-1] = (items[-1][0], f"{items[-1][1]} {text}")
                 continue
-            key = normalize_issue_key(value)
-            if key in seen_by_section[section]:
-                continue
-            seen_by_section[section].add(key)
-            values_by_section[section].append(value)
 
-    output = []
-    for section in DETAIL_SECTION_ORDER:
-        values = values_by_section[section]
-        if not values:
-            continue
-        wrapped_values = []
-        for value in values:
-            wrapped_values.extend(wrap_detail_value(value))
-        if not wrapped_values:
-            continue
-        output.append(f"{section} : {wrapped_values[0]}")
-        output.extend(f"{DETAIL_CONTINUATION_PREFIX}{value}" for value in wrapped_values[1:])
-    return output
+            numbered = bool(marker and marker[0].isdigit())
+            level = 0
+            if has_top:
+                if marker in SUB_ITEM_MARKERS or SQL_LINE_PATTERN.match(text):
+                    level = 1
+                elif numbered:
+                    level = 0 if top_marker and top_marker[0].isdigit() else 1
+                elif heading_open and marker is not None:
+                    level = 1
+            if level == 0:
+                has_top = True
+                top_marker = marker
+                heading_open = marker is None and not text.endswith(".")
+            items.append((level, text))
+    return items
 
 
 def grouped_issue_records(issue_records: list[dict]) -> list[dict]:
@@ -694,69 +585,16 @@ def grouped_issue_records(issue_records: list[dict]) -> list[dict]:
     return groups
 
 
-def format_issue_date(start_at: dt.datetime | None) -> str:
-    if not start_at:
-        return ""
-    return f"{start_at.month}/{start_at.day}"
-
-
 def issue_group_date_text(group: dict) -> str:
-    dates = []
-    seen = set()
-    for record in group["records"]:
-        start_at = record.get("작업시작일시")
-        if not start_at:
-            continue
-        key = start_at.date()
-        if key in seen:
-            continue
-        seen.add(key)
-        dates.append(key)
-    dates.sort()
+    records = group["records"]
+    if records and all(record.get("종류") == "파견" for record in records):
+        return ISSUE_DISPATCH_DATE_TEXT
+    dates = sorted({record["작업시작일시"].date() for record in records if record.get("작업시작일시")})
     return ", ".join(f"{date.month}/{date.day}" for date in dates)
 
 
-def grouped_issue_records_by_customer(issue_records: list[dict]) -> list[dict]:
-    groups = []
-    by_key = {}
-    for record in issue_records:
-        customer = str(record["고객사명"] or "").strip() or "고객사 미기재"
-        key = normalize_issue_key(customer)
-        if key not in by_key:
-            group = {"customer": customer, "engineers": [], "records": []}
-            by_key[key] = group
-            groups.append(group)
-        group = by_key[key]
-        engineer = str(record["엔지니어"] or "").strip() or "담당 미기재"
-        if engineer not in group["engineers"]:
-            group["engineers"].append(engineer)
-        group["records"].append(record)
-    for group in groups:
-        group["records"].sort(key=lambda item: item.get("작업시작일시") or dt.datetime.min)
-        # List engineers in the order they first worked on the customer.
-        group["engineers"] = list(
-            dict.fromkeys(str(record["엔지니어"] or "").strip() or "담당 미기재" for record in group["records"])
-        )
-    return groups
-
-
-def engineer_date_text(group: dict, engineer: str) -> str:
-    records = [
-        record
-        for record in group["records"]
-        if (str(record["엔지니어"] or "").strip() or "담당 미기재") == engineer
-    ]
-    return issue_group_date_text({"records": records})
-
-
 def issue_header_text(group: dict) -> str:
-    if len(group["engineers"]) > 1:
-        parts = []
-        for engineer in group["engineers"]:
-            date_text = engineer_date_text(group, engineer)
-            parts.append(f"{engineer} - {date_text}" if date_text else engineer)
-        return f"- {group['customer']} ({' , '.join(parts)})"
-    engineers = ",".join(group["engineers"])
+    engineers = ", ".join(group["engineers"])
     date_text = issue_group_date_text(group)
     suffix = f" - {date_text}" if date_text else ""
     return f"- {group['customer']} ({engineers}){suffix}"
@@ -776,11 +614,6 @@ def estimate_issue_row_height(text: str) -> float:
     return min(ISSUE_ROW_MAX_HEIGHT, max(ISSUE_ROW_BASE_HEIGHT, ISSUE_ROW_BASE_HEIGHT * line_count))
 
 
-def is_issue_highlight_line(text: str) -> bool:
-    line = re.sub(r"^[\s.ㆍ·\-]+", "", str(text or "").strip())
-    return bool(re.match(r"^(요청|요청/이슈|요청사항|원인|조치|조치사항|기타)\s*[:：]", line))
-
-
 def truncate_text(value: str, max_chars: int = 1400) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     if len(text) > max_chars:
@@ -788,139 +621,140 @@ def truncate_text(value: str, max_chars: int = 1400) -> str:
     return text
 
 
-def truncate_multiline(value: str, max_chars: int) -> str:
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in str(value or "").splitlines()]
-    text = "\n".join(line for line in lines if line and line not in {".", ":"})
+def truncate_multiline(value: str, max_chars: int = 2500) -> str:
+    # Keep line breaks and indentation hints so the LLM can see the item hierarchy.
+    lines = [line.rstrip().expandtabs(4) for line in str(value or "").splitlines()]
+    text = "\n".join(line for line in lines if line.strip())
     if len(text) > max_chars:
         return text[: max_chars - 3].rstrip() + "..."
     return text
 
 
-LLM_ISSUE_SYSTEM_PROMPT = """너는 DB 기술지원팀의 주간업무보고 '주간 주요 이슈' 작성자다.
-한 고객사에 대해 이번 주 여러 날짜에 기록된 지원건들을 받아, 팀장/임원이 한눈에 읽을 수 있는 보고 문안으로 통합 요약한다.
-
-[작성 원칙]
-1. 사실만 사용: 입력에 없는 내용, 수치, 원인, 결과를 추측해서 만들지 않는다. 명백한 오타만 교정한다(예: mariabackyp -> mariabackup).
-2. 통합: 날짜별로 반복·중복된 기록은 하나로 합치고, 시간 흐름(분석 -> 원인 -> 조치 -> 결과) 순서로 정리한다.
-3. 금주 성과 중심: '차주 계획', '향후 일정' 같은 다음 주 계획은 제외한다. 단, 미완료 후속 조치는 마지막 항목에 '~예정'으로 한 줄만 쓸 수 있다.
-4. 핵심 정보 보존: 버전(MySQL 8.0 -> 8.4), 대수/건수, 데이터 크기, 에러코드, 파라미터명, 진행률(1/15) 같은 구체 정보는 반드시 살린다.
-5. 문체: 보고서 개조식. 명사형 종결(~완료, ~확인, ~진행, ~지원, ~가이드, ~권고, ~예정), 마침표·따옴표·마크다운·번호 없이 쓴다.
-6. 길이: 항목 하나는 한 줄, 70자 안팎(최대 100자). 항목 수는 내용에 따라 2~6개. 내용이 빈약하면 억지로 늘리지 않는다.
-7. 세부 항목(sub): 대상 규모, 진행 현황, 분석 근거처럼 상위 항목을 뒷받침하는 수치·근거가 있을 때만 0~4개 사용한다.
-
-[title 작성]
-- 이번 주 이 고객사 지원을 대표하는 제목 한 줄. 지원내용 필드를 기반으로 하되 여러 건이면 공통 주제로 묶는다.
-- 예: 'MySQL 업그레이드 및 정밀진단', '일본법인 Deadlock 원인분석'
-
-[출력 형식] 아래 JSON 객체 하나만 출력한다.
-{"title": "대표 제목", "items": [{"text": "항목", "sub": ["세부", "..."]}]}"""
-
-LLM_ISSUE_EXAMPLE_INPUT = """고객사: A증권
-담당 엔지니어: 홍길동
-
-[지원건 1]
-일시: 11월 3일
-제품: MySQL Community
-종류: 파견
-지원내용: A증권_MySQL 업그레이드(파견)
-상세내용:
-구성 : Single, Replication
-요청사항 : MySQL8.0 -> MySQL8.4 버전 업그레이드
-: 총 20대 / 8개 서비스(운영+개발)
-: 제일 큰 datasize 약 2T
-조치사항 :
-- 8개 서비스 중 2개 서비스(4대) 신규 서버에 재 설치 및 이관
-: OS(RHEL 7) 버전으로 RHEL 9 버전으로 신규 서버에 재 설치
-- 개발 1개 서비스 업그레이드 완료
-: 작업 계획서, 결과서 작성
-진행 현황
-- 운영 : 0/8 업그레이드 완료
-- 개발 : 3/6 업그레이드 완료
-
-[지원건 2]
-일시: 11월 5일
-제품: MySQL Community
-종류: 지원
-지원내용: A증권 업그레이드 후 slow query 증가 분석
-상세내용:
-이슈사항 or 요청사항 : 개발 업그레이드 서버 slow query 증가
-조치사항 : - 옵티마이저 실행계획 변경 확인, 해당 쿼리 인덱스 힌트 적용 가이드
-차주 계획 : 운영 1차 서비스 업그레이드"""
-
-LLM_ISSUE_EXAMPLE_OUTPUT = json.dumps(
-    {
-        "title": "A증권 MySQL 업그레이드",
-        "items": [
-            {
-                "text": "MySQL 8.0 → 8.4 업그레이드 지원",
-                "sub": [
-                    "대상: 총 20대 / 8개 서비스(운영, 개발), 최대 Data Size 약 2TB",
-                    "8개 서비스 중 2개 서비스(4대)는 RHEL 7 → RHEL 9 신규 서버 재구축 및 데이터 이관 방식으로 진행",
-                ],
-            },
-            {"text": "개발 1개 서비스 추가 업그레이드 완료 및 작업계획서/결과서 작성", "sub": []},
-            {"text": "업그레이드 후 Slow Query 증가 건 실행계획 변경 확인 및 인덱스 힌트 적용 가이드", "sub": []},
-            {"text": "진행 현황", "sub": ["운영: 0/8 서비스 완료", "개발: 3/6 서비스 완료"]},
-        ],
-    },
-    ensure_ascii=False,
-)
-
-
-def build_llm_issue_prompt(group: dict, max_chars_per_record: int = 2500, max_total_chars: int = 12000) -> str:
-    header = [
-        f"고객사: {group['customer']}",
-        f"담당 엔지니어: {', '.join(group['engineers'])}",
-    ]
-    records_text = []
+def build_llm_issue_prompt(group: dict) -> str:
+    title, _ = issue_group_title(group["records"])
+    records_text = [f"보고서 제목(지원 내용): {title}"]
     for index, record in enumerate(group["records"], start=1):
         start_at = record.get("작업시작일시")
+        date_text = format_month_day(start_at) if start_at else ""
         records_text.append(
             "\n".join(
                 [
                     f"[지원건 {index}]",
-                    f"일시: {format_month_day(start_at) if start_at else ''}",
+                    f"일시: {date_text}",
+                    f"고객사: {record.get('고객사명') or ''}",
                     f"엔지니어: {record.get('엔지니어') or ''}",
                     f"제품: {record.get('제품명') or ''}",
                     f"종류: {record.get('종류') or ''}",
                     f"지원내용: {truncate_text(extract_support_content(record.get('지원내역') or ''), 350)}",
                     "상세내용:",
-                    truncate_multiline(record.get("상세내용") or "", max_chars_per_record),
+                    truncate_multiline(record.get("상세내용") or ""),
                 ]
             )
         )
-    body = "\n\n".join(records_text)
-    if len(body) > max_total_chars:
-        body = body[: max_total_chars - 3].rstrip() + "..."
-    return "\n".join(header) + "\n\n" + body
+    return "\n\n".join(records_text)
 
 
 def clean_llm_text(value) -> str:
-    text = re.sub(r"\s+", " ", str(value or "")).strip()
-    text = re.sub(r"^(?:[-*ㆍ•·]|ㄴ|\d+[\.)])\s*", "", text)
-    return text.strip().strip('"').rstrip(".").strip()
+    _, text = strip_item_markers(re.sub(r"\s+", " ", str(value or "")).strip())
+    text = re.sub(r"\*\*|__", "", text)
+    return tidy_item_text(text.strip().strip('"'))
 
 
-def parse_llm_issue_json(content: str) -> dict | None:
-    text = str(content or "").strip()
-    match = re.search(r"\{.*\}", text, re.DOTALL)
+def parse_llm_issue_json(content: str, seen: set[str], max_items: int = LLM_MAX_ITEMS) -> dict | None:
+    """Parse {"title", "items": [{"text", "sub": []}]} into a title and (level, text) items."""
+    match = re.search(r"\{.*\}", str(content or ""), re.DOTALL)
     if not match:
         return None
     data = json.loads(match.group(0))
-    title = clean_llm_text(data.get("title"))
-    items = []
+    title = clean_issue_title(clean_llm_text(data.get("title")))
+    items: list[tuple[int, str]] = []
+
+    def add(level: int, value) -> bool:
+        text = clean_llm_text(value)
+        if not text or text.upper() in NA_VALUES or re.match(r"^지원\s*내용\s*[:：]", text):
+            return False
+        key = normalize_issue_key(text)
+        if key in seen or (title and key == normalize_issue_key(title)):
+            return False
+        seen.add(key)
+        items.append((level, text))
+        return True
+
     for raw_item in data.get("items") or []:
+        if len(items) >= max_items:
+            break
         if isinstance(raw_item, str):
             raw_item = {"text": raw_item, "sub": []}
         if not isinstance(raw_item, dict):
             continue
-        item_text = clean_llm_text(raw_item.get("text"))
-        subs = [clean_llm_text(sub) for sub in raw_item.get("sub") or [] if clean_llm_text(sub)]
-        if item_text:
-            items.append({"text": item_text, "sub": subs})
-    if not title and not items:
+        if not add(0, raw_item.get("text")):
+            continue
+        subs = raw_item.get("sub") or []
+        for sub in subs if isinstance(subs, list) else [subs]:
+            add(1, sub)
+    if not items:
         return None
     return {"title": title, "items": items}
+
+
+LLM_ISSUE_SYSTEM_PROMPT = """너는 DB 기술지원팀(DS-2팀) 주간업무보고의 '2. 주간 주요 이슈' 작성자다.
+같은 고객사·같은 지원내용으로 묶인 지원건(여러 날짜·여러 엔지니어일 수 있음)을 받아, 팀장/임원이 한눈에 읽을 수 있는 보고 문안으로 정리한다.
+고객사/엔지니어/날짜 줄은 프로그램이 붙이므로 쓰지 않는다.
+
+[작성 원칙]
+1. 사실만 사용: 입력에 없는 내용, 수치, 원인, 결과를 추측해서 만들지 않는다. 명백한 오타만 교정한다(예: swpa -> swap).
+2. 통합: 날짜·엔지니어별로 중복된 기록은 하나로 합치고, 요청/현상 -> 원인/조치 -> 결과 -> 후속 일정 순서로 정리한다.
+3. 핵심 정보 보존: 버전, 대수/건수, 데이터 크기, 에러코드, 파라미터명과 값, 계정명, 진행률(13/15), 일정 날짜는 그대로 살린다. 버전·값 변경은 '→'로 쓴다.
+4. 후속 일정(운영 작업일, 재지원 예정 등)이 있으면 마지막 항목에 '~ 예정'으로 쓴다.
+5. 제외: 지원내용 제목과 같은 문장, 단순 구성 정보(Single, Master-Slave, 3EA 등), N/A, 라벨(구성/요청사항/조치사항/기타 특이사항).
+6. SQL 문장은 그대로 옮기지 않고 의미로 쓴다(GRANT PROCESS ON *.* ... -> PROCESS 권한 부여).
+7. 문체: 보고서 개조식, 명사형 종결(~ 수행, ~ 확인, ~ 지원, ~ 전달, ~ 완료, ~ 권고, ~ 예정). 마침표·따옴표·마크다운·번호 없이 쓴다.
+8. 길이: items는 2~8개, 항목 하나는 한 가지 사실로 한 줄(최대 100자 안팎). 내용이 빈약하면 억지로 늘리지 않는다.
+9. sub: 바로 위 항목을 뒷받침하는 대상 규모, 진행 현황, 원인 근거, 세부 조치, 일정이 있을 때만 0~4개 쓴다.
+
+[title]
+- 지원내용 값을 거의 그대로 쓴다. '(파견)'과 '고객사_제품'의 밑줄만 정리하고 명백한 오타만 교정한다.
+
+[출력 형식] 아래 JSON 객체 하나만 출력한다.
+{"title": "지원 내용 제목", "items": [{"text": "항목", "sub": ["세부", "..."]}]}"""
+
+LLM_ISSUE_EXAMPLE_INPUT = """보고서 제목(지원 내용): KT BOM-ADMIN MySQL 긴급 장애지원
+
+[지원건 1]
+일시: 11월 26일
+고객사: kt
+엔지니어: 고재훈
+제품: MySQL Community
+종류: 지원
+지원내용: KT BOM-ADMIN MySQL 긴급 장애지원
+상세내용:
+구성 : Master - Slave
+이슈사항 or 요청사항 :
+  MySQL Replication 동기화 이슈로 인한 방문지원
+조치사항 :
+  상태 확인 결과 Master서버 Failover로 인한 Replication 중지
+  Failover 원인은 스토리지 메인보드 교체작업으로 작업중 이슈로 인해
+  발생하였으며 기존 엑티브서버가 리부팅이 되면서 binlog에트렌젝션 유실발생
+  replicationDB는 master가 가지고있는 position보다 높은 값을 연결하고 있었으나
+  실제 master쪽 binlog를 확인해보면 failover 후 다음 binlog파일에서 rollback을 수행했음
+  rollback 포지션을 확인 후 repl서버에서 해당 값으로 설정 후 동기화 정상적으로 가져온 것 확인
+기타 특이사항 : N/A"""
+
+LLM_ISSUE_EXAMPLE_OUTPUT = json.dumps(
+    {
+        "title": "KT BOM-ADMIN MySQL 긴급 장애지원",
+        "items": [
+            {
+                "text": "MySQL Replication 동기화 장애로 긴급 현장 지원",
+                "sub": ["스토리지 메인보드 교체 작업 중 Active 서버 재기동 및 Failover 발생으로 Replication 중지"],
+            },
+            {"text": "Failover 과정에서 Binlog Transaction 유실 및 Replica가 Master보다 높은 Position을 참조하는 상태 확인", "sub": []},
+            {"text": "Master Binlog 분석을 통해 Rollback 지점 확인 후 Replica의 Replication Position 재설정", "sub": []},
+            {"text": "조치 후 Replication 정상 동기화 확인", "sub": []},
+        ],
+    },
+    ensure_ascii=False,
+)
 
 
 def call_openai_chat(config: dict, messages: list[dict], json_mode: bool = False) -> str:
@@ -1004,7 +838,7 @@ def describe_llm_error(error: Exception) -> str:
     return type(error).__name__
 
 
-def llm_issue_summary(group: dict, llm_config: dict | None) -> dict | None:
+def llm_issue_summary(group: dict, llm_config: dict | None, seen: set[str]) -> dict | None:
     if not llm_config or llm_config.get("_disabled_after_error"):
         return None
     messages = [
@@ -1020,23 +854,13 @@ def llm_issue_summary(group: dict, llm_config: dict | None) -> dict | None:
         llm_config["_disabled_after_error"] = True
         return None
     try:
-        summary = parse_llm_issue_json(content)
+        summary = parse_llm_issue_json(content, set(seen))
     except (json.JSONDecodeError, AttributeError, TypeError) as error:
         summary = None
         log(f"LLM 응답 해석 실패({type(error).__name__}): {group['customer']}")
     if summary is None:
         log(f"LLM 응답이 비어 있거나 형식이 달라 상세내용 기반 출력 사용: {group['customer']}")
     return summary
-
-
-def llm_issue_output_lines(group: dict, summary: dict) -> list[tuple[str, bool]]:
-    """Render an LLM summary as (text, highlight) rows in the report's issue layout."""
-    title = summary["title"] or extract_support_content(group["records"][0]["지원내역"])
-    lines = [(f"     . 지원 내용 : {title}", False)]
-    for item in summary["items"]:
-        lines.append((f"{LLM_ITEM_PREFIX}{item['text']}", True))
-        lines.extend((f"{LLM_SUB_ITEM_PREFIX}ㄴ {sub}", True) for sub in item["sub"])
-    return lines
 
 
 def classify_time(start_at: dt.datetime) -> str:
@@ -1410,27 +1234,22 @@ def write_issue_rows(
     else:
         output_lines.append(("", False, False))
 
-    # LLM mode merges each customer's records into one summary; local mode keeps per-content groups.
-    groups = grouped_issue_records_by_customer(issue_records) if llm_config else grouped_issue_records(issue_records)
-    for group in groups:
-        engineers = ",".join(group["engineers"])
-        output_lines.append((issue_header_text(group), True, False))
-        summary = llm_issue_summary(group, llm_config)
+    for group in grouped_issue_records(issue_records):
+        title, raw_titles = issue_group_title(group["records"])
+        seen = {normalize_issue_key(value) for value in [title, *raw_titles]}
+        summary = llm_issue_summary(group, llm_config, seen)
         if summary is not None:
-            output_lines.extend((text, False, highlight) for text, highlight in llm_issue_output_lines(group, summary))
-            output_lines.append(("", False, False))
-            continue
-        detail_lines = grouped_detail_lines(group["records"])
-        if llm_config and llm_config.get("_disabled_after_error"):
-            log(f"LLM 실패 후 상세내용 기반 출력 사용: {group['customer']} ({engineers})")
-            for line in detail_lines:
-                log(f"  - {line}")
-        detail_highlight = False
-        for line in detail_lines:
-            if not line.startswith(DETAIL_CONTINUATION_PREFIX):
-                detail_highlight = is_issue_highlight_line(line)
-            output_text = f"     {line}" if line.startswith(DETAIL_CONTINUATION_PREFIX) else f"     . {line}"
-            output_lines.append((output_text, False, detail_highlight))
+            title = summary["title"] or title
+            items = summary["items"]
+        else:
+            items = local_issue_items(group["records"], seen)
+            if llm_config and llm_config.get("_disabled_after_error"):
+                log(f"LLM 실패 후 상세내용 기반 출력 사용: {group['customer']} ({', '.join(group['engineers'])})")
+        output_lines.append((issue_header_text(group), True, False))
+        output_lines.append((f"{ISSUE_TITLE_PREFIX}{title}", False, False))
+        for level, text in items:
+            prefix = ISSUE_SUBITEM_PREFIX if level else ISSUE_ITEM_PREFIX
+            output_lines.append((f"{prefix}{text}", False, True))
         output_lines.append(("", False, False))
 
     tail_snapshot = snapshot_tail(ws, section3_row)
@@ -1456,6 +1275,7 @@ def write_issue_rows(
             cell.font = font
         else:
             font = copy.copy(ws.cell(first_content_row, 1).font)
+            font.bold = True
             if is_highlight:
                 font.color = ISSUE_HIGHLIGHT_COLOR
             cell.font = font
@@ -1608,7 +1428,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--latest-download",
         action="store_true",
-        help="D:\\Downloads에서 최신 주간업무보고 xlsx를 사용",
+        help="프로젝트 downloads 폴더에서 최신 주간업무보고 xlsx를 사용",
     )
     parser.add_argument("--template", type=Path, default=None, help="최종 주간보고 템플릿 xlsx")
     parser.add_argument("--output", type=Path, default=None, help="생성할 최종 보고서 xlsx")

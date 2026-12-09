@@ -48,9 +48,10 @@ copy config\llm.example.json config\llm.local.json
   "api_key": "YOUR_API_KEY_HERE",
   "model": "gpt-4o-mini",
   "base_url": "https://api.openai.com/v1",
-  "timeout_seconds": 30,
+  "timeout_seconds": 60,
   "temperature": 0.2,
-  "max_tokens": 500
+  "max_tokens": 1500,
+  "json_mode": true
 }
 ```
 
@@ -130,7 +131,7 @@ run-apply-to-sharepoint.bat "C:\path\to\sharepoint-weekly-report.xlsx"
 | `REPORT_END_DATE` | 실행 시 입력 | 조회 종료일 |
 | `REPORT_SUMMARY_MODE` | 실행 시 입력 | `llm` 또는 `local` |
 | `ROCKPAPER_DEPARTMENT` | `DS G` | Rockpaper 부서 드롭다운 선택값 |
-| `DOWNLOAD_DIR` | `D:\Downloads` | 다운로드 파일 저장 위치 |
+| `DOWNLOAD_DIR` | `downloads` | 다운로드 파일 저장 위치 |
 | `ROCKPAPER_PROFILE_DIR` | `.rockpaper-browser-profile` | Playwright 로그인 프로필 위치 |
 | `LLM_CONFIG_PATH` | `config\llm.local.json` | LLM 설정 파일 위치 |
 | `HEADLESS` | `1` | 브라우저 창 표시 여부. `0`이면 화면 표시 |
