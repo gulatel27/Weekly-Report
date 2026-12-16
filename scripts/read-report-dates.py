@@ -12,8 +12,17 @@ def configure_output() -> None:
         sys.stderr.reconfigure(encoding="utf-8")
 
 
-def parse_date(value: str) -> dt.date:
+def this_week_range(today: dt.date | None = None) -> tuple[dt.date, dt.date]:
+    today = today or dt.date.today()
+    monday = today - dt.timedelta(days=today.weekday())
+    return monday, monday + dt.timedelta(days=6)
+
+
+def parse_date(value: str, default: dt.date) -> dt.date:
+    """Empty input (Enter only) means the default date."""
     text = re.sub(r"[-/.]", "", value.strip())
+    if not text:
+        return default
     if not re.fullmatch(r"\d{8}", text):
         raise ValueError("날짜는 YYYYMMDD 형식으로 입력하세요.")
     return dt.datetime.strptime(text, "%Y%m%d").date()
@@ -54,8 +63,12 @@ def main() -> int:
     args = parse_args()
 
     try:
-        start_date = parse_date(input("시작일을 입력하세요 (YYYYMMDD): "))
-        end_date = parse_date(input("종료일을 입력하세요 (YYYYMMDD): "))
+        monday, sunday = this_week_range()
+        print(f"엔터만 누르면 이번 주({monday:%Y-%m-%d} ~ {sunday:%Y-%m-%d})로 설정합니다.")
+        start_date = parse_date(input(f"시작일을 입력하세요 (YYYYMMDD, 기본 {monday:%Y%m%d}): "), monday)
+        # Default end date: 6 days after the start date (one full week).
+        default_end = start_date + dt.timedelta(days=6)
+        end_date = parse_date(input(f"종료일을 입력하세요 (YYYYMMDD, 기본 {default_end:%Y%m%d}): "), default_end)
         summary_mode = prompt_summary_mode()
     except EOFError:
         print("입력 오류: 날짜를 입력해야 합니다.", file=sys.stderr)

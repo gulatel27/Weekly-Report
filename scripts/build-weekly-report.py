@@ -30,16 +30,18 @@ ISSUE_ROW_WRAP_UNITS = 190
 ISSUE_ROW_BASE_HEIGHT = 18
 ISSUE_ROW_MAX_HEIGHT = 240
 ISSUE_HIGHLIGHT_COLOR = "FFFF0000"
-# 주간 주요 이슈 출력 형식 (Template 최종본 DS-2팀 시트 기준)
-#   - 고객사 (엔지니어) - 11/28
-#        . 지원 내용 : 지원내용 제목
-#                        · 주요 항목            (빨간색)
-#                          ㄴ 하위 항목         (빨간색)
-ISSUE_TITLE_PREFIX = "     . 지원 내용 : "
-ISSUE_ITEM_PREFIX = " " * 21 + "· "
-ISSUE_SUBITEM_PREFIX = " " * 23 + "ㄴ "
+# 주간 주요 이슈 출력 형식 (2026-12 부서장 주간보고 작성 가이드 기준)
+#   고객사 지원 업무 - 핵심 진행 현황 (엔지니어 / 12/2, 12/3)     (검은색)
+#      - 이번주 : 금주 수행 업무 및 주요 결과                     (빨간색)
+#      - 상태 : 누적 진행 현황, 주요 문제, 조치 결과 및 리스크
+#      - 향후 계획 : 잔여 업무, 조치 담당 및 목표 일정
+#      - 요청 : 부서장의 의사결정 및 지원 필요 사항
+# 향후 계획과 요청이 모두 없으면 '- 향후 계획 및 요청 : 없음' 한 줄로 쓴다.
+ISSUE_FIELD_PREFIX = "     - "
+ISSUE_FIELDS = [("this_week", "이번주"), ("status", "상태"), ("plan", "향후 계획"), ("request", "요청")]
+ISSUE_NONE_TEXT = "없음"
+ISSUE_STATUS_DEFAULT = "특이사항 없음"
 ISSUE_DISPATCH_DATE_TEXT = "상주지원"
-LLM_MAX_ITEMS = 10
 SKIPPED_DETAIL_SECTIONS = {"구성"}
 NA_VALUES = {"N/A", "NA", "NO", "NONE", "없음", "-"}
 SUB_ITEM_MARKERS = {":", "：", "ㄴ", "└"}
@@ -437,6 +439,11 @@ def detail_label(raw_label: str) -> str | None:
         "요청사항": "요청/이슈",
         "요청/이슈": "요청/이슈",
         "요청": "요청/이슈",
+        "이슈": "이슈",
+        "진행현황": "상태",
+        "향후계획": "계획",
+        "계획": "계획",
+        "향후일정": "계획",
         "원인": "원인",
         "조치사항": "조치",
         "조치": "조치",
@@ -490,6 +497,8 @@ def tidy_item_text(text: str) -> str:
     return text + ")" * missing if missing > 0 else text
 
 
+# A line ending like this continues on the next line ('... HA 절체 및' / '... 적용시').
+CONTINUED_LINE_PATTERN = re.compile(r"(,|\s및|\s또는|적용\s*시|변경\s*시|경우)$")
 TITLE_TRAILING_WORDS = re.compile(r"(요청|지원|수행|진행|확인|완료|작성|검토|회신|문의|에대한|관련|작업)+$")
 
 
@@ -516,13 +525,14 @@ def is_title_duplicate(text: str, titles) -> bool:
     return False
 
 
-def local_issue_items(records: list[dict], seen: set[str], titles=()) -> list[tuple[int, str]]:
-    """Convert Rockpaper 상세내용 text into (level, text) items without an LLM.
+def local_issue_items(records: list[dict], seen: set[str], titles=()) -> list[tuple[int, str, str | None]]:
+    """Convert Rockpaper 상세내용 text into (level, text, section) items without an LLM.
 
-    level 0 is rendered as '·' and level 1 as 'ㄴ'. Labels such as 구성/요청사항/조치사항
-    are removed, 구성 values and N/A are dropped, and lines equal to the title are skipped.
+    level 0 is a main item and level 1 belongs to the item above it. Labels such as
+    구성/요청사항/조치사항 are removed (section keeps the label), 구성 values and N/A
+    are dropped, and lines equal to the title are skipped.
     """
-    items: list[tuple[int, str]] = []
+    items: list[tuple[int, str, str | None]] = []
     for record in records:
         raw_lines = [line for line in str(record.get("상세내용") or "").splitlines() if line.strip()]
         # Rockpaper editor style: first line ' : ...', following lines '    . ...'
@@ -564,8 +574,8 @@ def local_issue_items(records: list[dict], seen: set[str], titles=()) -> list[tu
                 continue
             seen.add(key)
 
-            if items and items[-1][1].endswith(","):
-                items[-1] = (items[-1][0], f"{items[-1][1]} {text}")
+            if items and CONTINUED_LINE_PATTERN.search(items[-1][1]):
+                items[-1] = (items[-1][0], f"{items[-1][1]} {text}", items[-1][2])
                 continue
 
             numbered = bool(marker and marker[0].isdigit())
@@ -581,8 +591,103 @@ def local_issue_items(records: list[dict], seen: set[str], titles=()) -> list[tu
                 has_top = True
                 top_marker = marker
                 heading_open = marker is None and not text.endswith(".")
-            items.append((level, text))
+            items.append((level, text, section))
     return items
+
+
+# 상세내용 줄을 새 보고 형식의 칸(이번주/상태/향후 계획/요청)으로 나누는 규칙 (LLM 미사용 모드)
+LOCAL_PLAN_PATTERN = re.compile(
+    r"예정|계획(?!\s*중)|추후|차주|향후|다음\s*주|재방문|재지원|하기로\s*함|진행\s*하기로|협의\s*(필요|중)"
+)
+LOCAL_REQUEST_PATTERN = re.compile(
+    r"의사\s*결정|결정\s*필요|인력\s*(추가|지원|배정)|추가\s*배정|부서장|구매\s*필요|승인\s*필요"
+)
+LOCAL_PROBLEM_PATTERN = re.compile(r"캔슬|취소|연기|보류|실패|미완료|불가|남음|잔여|지연")
+LOCAL_STATUS_PATTERN = re.compile(
+    r"원인|리스크|위험|가능성|모니터링|진행\s*현황|진행률|\d+\s*/\s*\d+|\d+\s*%|특이사항|정상|해결|복구|"
+    r"장애|이슈|에러|error|오류|현상|미\s*출력"
+    r"|" + LOCAL_PROBLEM_PATTERN.pattern,
+    re.IGNORECASE,
+)
+LOCAL_FRACTION_PATTERN = re.compile(r"\d+\s*/\s*\d+")
+
+
+def classify_local_item(text: str, section: str | None) -> str:
+    if LOCAL_REQUEST_PATTERN.search(text):
+        return "request"
+    if section == "계획" or LOCAL_PLAN_PATTERN.search(text):
+        return "plan"
+    if section in {"상태", "원인", "기타", "이슈"} or LOCAL_STATUS_PATTERN.search(text):
+        return "status"
+    return "this_week"
+
+
+def local_issue_summary(group: dict, title: str, seen: set[str], titles=()) -> dict:
+    """Rule-based (no LLM) version of the 이번주/상태/향후 계획/요청 summary."""
+    entries = local_issue_items(group["records"], seen, titles)
+    # Attach sub-items to their main item; a sub-item that is itself a plan/request moves out.
+    blocks: list[dict] = []
+    for level, text, section in entries:
+        if level and blocks:
+            field = classify_local_item(text, section)
+            if field in {"plan", "request"} and field != blocks[-1]["field"]:
+                blocks.append({"field": field, "text": text, "subs": []})
+            else:
+                blocks[-1]["subs"].append(text)
+            continue
+        blocks.append({"field": classify_local_item(text, section), "text": text, "subs": []})
+
+    fields: dict[str, list[str]] = {key: [] for key, _ in ISSUE_FIELDS}
+    for block in blocks:
+        text = block["text"]
+        if block["subs"]:
+            text = f"{text.rstrip(':： ')}: {', '.join(block['subs'])}"
+        fields[block["field"]].append(text)
+
+    if not fields["this_week"]:
+        fields["this_week"].append(title)
+    if not fields["status"]:
+        fields["status"].append(ISSUE_STATUS_DEFAULT)
+
+    all_text = " ".join(f"{block['text']} {' '.join(block['subs'])}" for block in blocks)
+    fractions = [
+        tidy_item_text(re.sub(r"\s*[:：]\s*", " ", sub))
+        for block in blocks
+        for sub in [block["text"], *block["subs"]]
+        if LOCAL_FRACTION_PATTERN.search(sub)
+    ]
+    records = group["records"]
+    if fractions:
+        headline = ", ".join(fractions[:2])
+    elif LOCAL_PROBLEM_PATTERN.search(all_text):
+        headline = "미완료 사항 있음"
+    elif fields["plan"]:
+        headline = "진행 중"
+    elif records and all(record.get("종류") == "파견" for record in records):
+        headline = "상주지원 진행 중"
+    else:
+        headline = "지원 완료"
+    return {
+        "title": issue_subject(group["customer"], title),
+        "headline": headline,
+        **{key: ". ".join(values) for key, values in fields.items()},
+    }
+
+
+def compact_name_key(text: str) -> str:
+    text = re.sub(r"\(\s*주\s*\)|주식회사", "", str(text or ""))
+    return re.sub(r"[\s_\-().·,/]", "", text).lower()
+
+
+def issue_subject(customer: str, title: str) -> str:
+    """'고객사 지원 업무' — prefix the customer unless the title already names it."""
+    customer = str(customer or "").strip()
+    title = str(title or "").strip()
+    customer_key = compact_name_key(customer)
+    if not customer_key or customer == "고객사 미기재" or customer_key in compact_name_key(title):
+        return title or customer
+    customer_name = re.sub(r"\s*\(\s*주\s*\)\s*", "", customer).strip()
+    return f"{customer_name} {title}".strip()
 
 
 def grouped_issue_records(issue_records: list[dict]) -> list[dict]:
@@ -620,11 +725,32 @@ def issue_group_date_text(group: dict) -> str:
     return ", ".join(f"{date.month}/{date.day}" for date in dates)
 
 
-def issue_header_text(group: dict) -> str:
+def issue_header_text(group: dict, summary: dict) -> str:
+    """'고객사 지원 업무 - 핵심 진행 현황 (엔지니어 / 날짜)'"""
     engineers = ", ".join(group["engineers"])
     date_text = issue_group_date_text(group)
-    suffix = f" - {date_text}" if date_text else ""
-    return f"- {group['customer']} ({engineers}){suffix}"
+    meta = f"{engineers} / {date_text}" if date_text else engineers
+    headline = summary.get("headline") or ""
+    text = f"{summary['title']} - {headline}" if headline else summary["title"]
+    return f"{text} ({meta})"
+
+
+def issue_field_lines(summary: dict) -> list[str]:
+    def value(key: str) -> str:
+        text = str(summary.get(key) or "").strip()
+        return "" if text.upper() in NA_VALUES else text
+
+    lines = [
+        f"{ISSUE_FIELD_PREFIX}이번주 : {value('this_week') or summary['title']}",
+        f"{ISSUE_FIELD_PREFIX}상태 : {value('status') or ISSUE_STATUS_DEFAULT}",
+    ]
+    plan, request = value("plan"), value("request")
+    if not plan and not request:
+        lines.append(f"{ISSUE_FIELD_PREFIX}향후 계획 및 요청 : {ISSUE_NONE_TEXT}")
+    else:
+        lines.append(f"{ISSUE_FIELD_PREFIX}향후 계획 : {plan or ISSUE_NONE_TEXT}")
+        lines.append(f"{ISSUE_FIELD_PREFIX}요청 : {request or ISSUE_NONE_TEXT}")
+    return lines
 
 
 def issue_text_units(text: str) -> int:
@@ -685,6 +811,7 @@ def build_llm_issue_prompt(group: dict) -> str:
 LLM_EXCLUDED_LABEL_PATTERN = re.compile(
     r"^(지원\s*내용|구성|담당(\s*엔지니어)?|엔지니어|지원\s*(기간|일시|일자)|작업\s*일시|일시)\s*[:：]"
 )
+LLM_FIELD_LABEL_PATTERN = re.compile(r"^(이번\s*주|금주|상태|향후\s*계획|계획|요청)\s*[:：]\s*")
 
 
 def clean_llm_text(value) -> str:
@@ -693,67 +820,135 @@ def clean_llm_text(value) -> str:
     return tidy_item_text(text.strip().strip('"'))
 
 
-def parse_llm_issue_json(content: str, seen: set[str], titles=(), max_items: int = LLM_MAX_ITEMS) -> dict | None:
-    """Parse {"title", "items": [{"text", "sub": []}]} into a title and (level, text) items."""
+def clean_llm_field(value) -> str:
+    """A field may come back as a string or a list of sentences; return one line."""
+    parts = value if isinstance(value, list) else [value]
+    sentences = []
+    for part in parts:
+        text = LLM_FIELD_LABEL_PATTERN.sub("", clean_llm_text(part))
+        if not text or LLM_EXCLUDED_LABEL_PATTERN.match(text):
+            continue
+        if text.upper() in NA_VALUES or text.rstrip(".") in {"없음", "해당 없음", "해당없음"}:
+            continue
+        if text not in sentences:
+            sentences.append(text)
+    return ". ".join(sentences)
+
+
+def parse_llm_issue_json(content: str, group: dict, fallback_title: str) -> dict | None:
+    """Parse {"title", "headline", "this_week", "status", "plan", "request"}."""
     match = re.search(r"\{.*\}", str(content or ""), re.DOTALL)
     if not match:
         return None
     data = json.loads(match.group(0))
+    source_text = group_source_text(group)
     title = clean_issue_title(clean_llm_text(data.get("title")))
-    titles = [*titles, title] if title else list(titles)
-    items: list[tuple[int, str]] = []
-
-    def add(level: int, value) -> bool:
-        text = clean_llm_text(value)
-        if not text or text.upper() in NA_VALUES or LLM_EXCLUDED_LABEL_PATTERN.match(text):
-            return False
-        key = normalize_issue_key(text)
-        if key in seen or is_title_duplicate(text, titles):
-            return False
-        seen.add(key)
-        items.append((level, text))
-        return True
-
-    for raw_item in data.get("items") or []:
-        if len(items) >= max_items:
-            break
-        if isinstance(raw_item, str):
-            raw_item = {"text": raw_item, "sub": []}
-        if not isinstance(raw_item, dict):
-            continue
-        # When the parent only repeats the title, keep its details as top-level items.
-        dropped_parent = not add(0, raw_item.get("text"))
-        subs = raw_item.get("sub") or []
-        for sub in subs if isinstance(subs, list) else [subs]:
-            add(0 if dropped_parent else 1, sub)
-    if not items:
+    unknown = title_words_not_in_source(title, source_text)
+    if not title or unknown:
+        if unknown:
+            log(f"LLM 제목에 원문에 없는 단어가 있어 원래 제목 사용: {title} (없는 단어: {', '.join(unknown)})")
+        title = fallback_title
+    summary = {
+        "title": issue_subject(group["customer"], title),
+        "headline": clean_llm_field(data.get("headline")),
+    }
+    for key, _ in ISSUE_FIELDS:
+        summary[key] = clean_llm_field(data.get(key))
+    tidy_issue_summary_fields(summary)
+    if not LOCAL_PLAN_PATTERN.search(source_text):
+        # The source mentions no future work, so any plan / '예정' wording was made up by the LLM.
+        if summary["plan"]:
+            log(f"원문에 예정·계획 내용이 없어 LLM 향후 계획 제외: {group['customer']} ({summary['plan']})")
+            summary["plan"] = ""
+        if UNSUPPORTED_PLAN_WORDS.search(summary["headline"]):
+            dispatch_only = all(record.get("종류") == "파견" for record in group["records"])
+            summary["headline"] = "상주지원 진행 중" if dispatch_only else "지원 완료"
+        for key in ("this_week", "status"):
+            summary[key] = UNSUPPORTED_PLAN_WORDS.sub("", summary[key]).strip()
+    if not summary["this_week"] and not summary["status"]:
         return None
-    return {"title": title, "items": items}
+    return summary
 
 
-LLM_ISSUE_SYSTEM_PROMPT = """너는 DB 기술지원팀(DS-2팀) 주간업무보고의 '2. 주간 주요 이슈' 작성자다.
-같은 고객사·같은 지원내용으로 묶인 지원건(여러 날짜·여러 엔지니어일 수 있음)을 받아, 팀장/임원이 한눈에 읽을 수 있는 보고 문안으로 정리한다.
-고객사/엔지니어/날짜 줄은 프로그램이 붙이므로 쓰지 않는다.
+UNSUPPORTED_PLAN_WORDS = re.compile(r"\s*(예정|준비\s*중)")
+
+
+def group_source_text(group: dict) -> str:
+    parts = []
+    for record in group["records"]:
+        parts += [str(record.get(key) or "") for key in ("고객사명", "제품명", "지원내역")]
+    return "\n".join(parts)
+
+
+def title_words_not_in_source(title: str, source_text: str) -> list[str]:
+    """Words of the LLM title that never appear in the Rockpaper text (e.g. an invented product name)."""
+    source_key = re.sub(r"\s+", "", source_text).lower()
+    unknown = []
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9.\-]*|[가-힣]{2,}", title):
+        key = word.lower().rstrip(".")
+        if key not in source_key and word not in unknown:
+            unknown.append(word)
+    return unknown
+
+
+PLANNED_SENTENCE_PATTERN = re.compile(r"(예정|예정임|계획)$")
+NO_ISSUE_SENTENCE_PATTERN = re.compile(r"^(특이\s*사항|이슈)\s*없음$")
+STATUS_PROBLEM_PATTERN = re.compile(
+    r"미\s*출력|미완료|불가|실패|취소|캔슬|연기|지연|중단|장애|오류|에러|리스크|가능성|필요|대기|않|못"
+)
+
+
+def tidy_issue_summary_fields(summary: dict) -> None:
+    """Move '~ 예정' sentences into plan, and drop '특이사항 없음' next to a reported problem."""
+    def sentences(text: str) -> list[str]:
+        return [part.strip() for part in re.split(r"(?<=[^\d])\.\s+", text or "") if part.strip()]
+
+    plan = sentences(summary.get("plan"))
+    for key in ("this_week", "status"):
+        kept = []
+        for sentence in sentences(summary.get(key)):
+            if PLANNED_SENTENCE_PATTERN.search(sentence):
+                if sentence not in plan:
+                    plan.append(sentence)
+            else:
+                kept.append(sentence)
+        summary[key] = ". ".join(kept)
+    summary["plan"] = ". ".join(plan)
+
+    status = sentences(summary.get("status"))
+    others = [sentence for sentence in status if not NO_ISSUE_SENTENCE_PATTERN.match(sentence)]
+    if others and len(others) < len(status) and any(STATUS_PROBLEM_PATTERN.search(item) for item in others):
+        summary["status"] = ". ".join(others)
+
+
+LLM_ISSUE_SYSTEM_PROMPT = """너는 DB 기술지원팀(DS-2팀) 주간보고의 '2. 주간 주요 이슈' 작성자다.
+같은 고객사·같은 지원내용으로 묶인 지원건(여러 날짜·여러 엔지니어일 수 있음)을 받아, 부서장 보고용 문안으로 정리한다.
+주간보고는 업무일지가 아니라 현황·리스크·향후 계획·의사결정 중심의 관리 보고다.
+
+[출력 항목]
+- title: 고객사 + 지원 업무. 입력에 없는 제품명·단어를 넣지 않는다. 지원내용 값을 거의 그대로 쓰되 '(파견)'과 '고객사_제품'의 밑줄만 정리한다. 예: 키움증권 MySQL 업그레이드
+- headline: 핵심 진행 현황 한 구절(30자 안팎). 진행률이 있으면 수치로(예: 운영 13/15 서비스 완료), 끝난 건은 결과로(예: 복제 정상화 완료, 점검 완료·특이사항 없음), 미완료·리스크가 있으면 그 사실로(예: 하드웨어 문제로 작업 취소, 재일정 필요).
+- this_week: 금주 수행 업무 및 주요 결과. 1~3문장.
+- status: 누적 진행 현황, 주요 문제·원인, 조치 결과, 남은 리스크. 1~3문장. 문제가 없고 정상 완료면 '특이사항 없음'처럼 짧게 쓴다.
+  문제·미완료·확인 필요 사항이 하나라도 있으면 '특이사항 없음'을 쓰지 않는다.
+- plan: 잔여 업무, 담당, 목표 일정. 입력에 후속 작업·예정·잔여 업무가 있을 때만 쓴다. 없으면 빈 문자열("").
+  '~ 예정'인 내용은 this_week나 status가 아니라 plan에 쓴다.
+- request: 부서장의 의사결정이나 조직 차원의 지원(인력 배정, 일정 재협의 결정, 구매·승인 등)이 필요하다고 입력에 드러난 경우에만 쓴다. 고객 요청사항은 request가 아니다. 대부분 빈 문자열("").
 
 [작성 원칙]
-1. 사실만 사용: 입력에 없는 내용, 수치, 원인, 결과를 추측해서 만들지 않는다. 명백한 오타만 교정한다(예: swpa -> swap).
-2. 통합: 날짜·엔지니어별로 중복된 기록은 하나로 합치고, 요청/현상 -> 원인/조치 -> 결과 -> 후속 일정 순서로 정리한다.
-3. 핵심 정보 보존: 버전, 대수/건수, 데이터 크기, 에러코드, 파라미터명과 값, 계정명, 일정 날짜는 그대로 살린다.
-   버전·설정값 변경은 반드시 'A → B'로 쓴다('A에서 B로' 금지). 예: MySQL 8.0 → 8.4, expire_logs_days 3 → 8
-4. 진행 현황·진행률(예: 운영 13/15, 개발 10/12)이 입력에 있으면 반드시 '진행 현황' 항목과 sub로 넣는다. 완료된 작업 실적도 빠뜨리지 않는다.
-5. 후속 일정(운영 작업일, 재지원 예정 등)이 있으면 마지막 항목에 '~ 예정'으로 쓴다.
-6. 제외: 지원내용 제목을 되풀이하는 문장(예: '~ 지원 요청', '~ 수행'만 붙인 문장), 구성 정보(Single, Master-Slave, 13EA, Active-Standby 등),
-   보고서 머리줄에 이미 있는 작업 날짜·엔지니어 이름(예: '11월 23일 및 25일에 걸쳐 수행'), N/A, 라벨(구성/요청사항/조치사항/기타 특이사항).
-7. SQL 문장은 그대로 옮기지 않고 의미로 쓴다(GRANT PROCESS ON *.* ... -> PROCESS 권한 부여).
-8. 문체: 보고서 개조식, 명사형 종결(~ 수행, ~ 확인, ~ 지원, ~ 전달, ~ 완료, ~ 권고, ~ 예정). 마침표·따옴표·마크다운·번호 없이 쓴다.
-9. 길이: items는 2~8개, 항목 하나는 한 가지 사실로 한 줄(최대 100자 안팎). 내용이 빈약하면 억지로 늘리지 않는다.
-10. sub: 바로 위 항목을 뒷받침하는 대상 규모, 진행 현황, 원인 근거, 세부 조치, 일정이 있을 때만 0~4개 쓴다.
+0. 입력된 지원건은 모두 해당 일시에 이미 수행한 업무다. '예정', '준비 중'으로 쓰지 않는다. 상세내용에 '예정/추후/차주' 등으로 적힌 내용만 plan이다.
+   이미 수행한 조치(예: 'values.yaml 수정해서 다시 업그레이드 진행')는 this_week에 쓰고 '재진행 예정'으로 바꾸지 않는다.
+1. 사실만 사용: 입력에 없는 계획, 일정, 수치, 원인, 리스크, 요청을 만들지 않는다. 명백한 오타만 교정한다(예: swpa -> swap).
+2. 통합: 날짜·엔지니어별로 중복된 기록은 하나로 합친다. 같은 내용을 여러 항목에 되풀이하지 않는다.
+3. 핵심 정보 보존: 버전, 대수/건수, 데이터 크기, 에러코드, 파라미터명과 값, 일정 날짜는 그대로 살린다.
+   버전·설정값·방식 변경은 반드시 'A → B'로 쓴다('A에서 B로' 금지). 예: MySQL 8.0 → 8.4.11, mysql_native_password → caching_sha2_password
+4. 특이사항 없이 끝난 업무는 짧게 쓴다. 장애, 미완료, 일정 지연, 잠재 리스크는 status와 plan에 분명하게 쓴다.
+5. 고객사/엔지니어/작업 날짜, 구성 정보(Single, Master-Slave, 13EA 등), 라벨(구성/요청사항/조치사항)은 쓰지 않는다. 프로그램이 따로 붙인다.
+6. SQL 문장은 그대로 옮기지 않고 의미로 쓴다(GRANT PROCESS ON *.* ... -> PROCESS 권한 부여).
+7. 문체: 보고서 개조식, 명사형 종결(~ 수행, ~ 확인, ~ 완료, ~ 예정, ~ 필요). 문장 사이는 '. '로 잇고 마지막 마침표·따옴표·마크다운·번호는 쓰지 않는다.
 
-[title]
-- 지원내용 값을 거의 그대로 쓴다. '(파견)'과 '고객사_제품'의 밑줄만 정리하고 명백한 오타만 교정한다.
-
-[출력 형식] 아래 JSON 객체 하나만 출력한다.
-{"title": "지원 내용 제목", "items": [{"text": "항목", "sub": ["세부", "..."]}]}"""
+[출력 형식] 아래 JSON 객체 하나만 출력한다. 값은 모두 문자열이다.
+{"title": "", "headline": "", "this_week": "", "status": "", "plan": "", "request": ""}"""
 
 LLM_ISSUE_EXAMPLE_INPUT = """보고서 제목(지원 내용): KT BOM-ADMIN MySQL 긴급 장애지원
 
@@ -777,6 +972,18 @@ LLM_ISSUE_EXAMPLE_INPUT = """보고서 제목(지원 내용): KT BOM-ADMIN MySQL
   rollback 포지션을 확인 후 repl서버에서 해당 값으로 설정 후 동기화 정상적으로 가져온 것 확인
 기타 특이사항 : N/A"""
 
+LLM_ISSUE_EXAMPLE_OUTPUT = json.dumps(
+    {
+        "title": "KT BOM-ADMIN MySQL 긴급 장애지원",
+        "headline": "Replication 정상화 완료",
+        "this_week": "Replication 동기화 장애로 긴급 방문. Master Binlog 분석으로 Rollback 지점 확인 후 Replica의 Replication Position 재설정",
+        "status": "스토리지 메인보드 교체 중 Active 서버 재기동·Failover로 Binlog Transaction 유실 및 Replication 중지 발생. 조치 후 정상 동기화 확인",
+        "plan": "",
+        "request": "",
+    },
+    ensure_ascii=False,
+)
+
 LLM_ISSUE_EXAMPLE_INPUT_2 = """보고서 제목(지원 내용): A증권 MySQL 업그레이드
 
 [지원건 1]
@@ -798,35 +1005,47 @@ A증권_MySQL 업그레이드(파견)
     - 운영서버 expire_logs_days 3 -> 8 설정변경
     - 11월 08일(토) 3개 운영 서비스 업그레이드 작업 예정
     - 11월 1주차에 2개 운영 서비스 업그레이드 완료
+    - 레거시 서버 1개 서비스는 OS 호환 문제로 업그레이드 가능 여부 고객사 결정 대기
     진행 현황
     - 운영 : 2/8 업그레이드 완료
     - 개발 : 5/6 업그레이드 완료"""
 
 LLM_ISSUE_EXAMPLE_OUTPUT_2 = json.dumps(
     {
-        "title": "A증권 MySQL 업그레이드",
-        "items": [
-            {"text": "MySQL 8.0 → 8.4 업그레이드 지원", "sub": ["대상: 총 20대 / 8개 서비스(운영/개발), 최대 Data Size 약 2TB"]},
-            {"text": "운영 서버 expire_logs_days 설정 변경(3 → 8)", "sub": []},
-            {"text": "업그레이드 일정", "sub": ["11월 1주차 운영 서비스 2개 업그레이드 완료", "11/08(토) 운영 서비스 3개 업그레이드 예정"]},
-            {"text": "진행 현황", "sub": ["운영: 2/8 서비스 완료", "개발: 5/6 서비스 완료"]},
-        ],
+        "title": "A증권 MySQL 8.0 → 8.4 업그레이드",
+        "headline": "운영 2/8, 개발 5/6 서비스 완료",
+        "this_week": "운영 서비스 2개 업그레이드 완료. 운영 서버 expire_logs_days 3 → 8 변경",
+        "status": "총 20대 / 8개 서비스(최대 Data Size 약 2TB) 중 운영 2/8, 개발 5/6 서비스 완료. 레거시 서버 1개 서비스는 OS 호환 문제로 고객사 결정 대기",
+        "plan": "11/08(토) 운영 서비스 3개 업그레이드 예정",
+        "request": "",
     },
     ensure_ascii=False,
 )
 
-LLM_ISSUE_EXAMPLE_OUTPUT = json.dumps(
+LLM_ISSUE_EXAMPLE_INPUT_3 = """보고서 제목(지원 내용): D제조 MariaDB 4분기 정기점검
+
+[지원건 1]
+일시: 12월 3일
+고객사: D제조
+엔지니어: 홍길동
+제품: MariaDB
+종류: 점검
+지원내용: D제조_MariaDB 4분기 정기점검
+상세내용:
+구성 : Master - Slave
+조치사항 :
+ - 4분기 정기점검 수행
+ - DB 상태 및 Replication 정상 확인
+기타 특이사항 : N/A"""
+
+LLM_ISSUE_EXAMPLE_OUTPUT_3 = json.dumps(
     {
-        "title": "KT BOM-ADMIN MySQL 긴급 장애지원",
-        "items": [
-            {
-                "text": "MySQL Replication 동기화 장애로 긴급 현장 지원",
-                "sub": ["스토리지 메인보드 교체 작업 중 Active 서버 재기동 및 Failover 발생으로 Replication 중지"],
-            },
-            {"text": "Failover 과정에서 Binlog Transaction 유실 및 Replica가 Master보다 높은 Position을 참조하는 상태 확인", "sub": []},
-            {"text": "Master Binlog 분석을 통해 Rollback 지점 확인 후 Replica의 Replication Position 재설정", "sub": []},
-            {"text": "조치 후 Replication 정상 동기화 확인", "sub": []},
-        ],
+        "title": "D제조 MariaDB 4분기 정기점검",
+        "headline": "점검 완료",
+        "this_week": "MariaDB 4분기 정기점검 수행",
+        "status": "DB 상태 및 Replication 정상 확인. 특이사항 없음",
+        "plan": "",
+        "request": "",
     },
     ensure_ascii=False,
 )
@@ -913,7 +1132,7 @@ def describe_llm_error(error: Exception) -> str:
     return type(error).__name__
 
 
-def llm_issue_summary(group: dict, llm_config: dict | None, seen: set[str], titles=()) -> dict | None:
+def llm_issue_summary(group: dict, llm_config: dict | None, title: str) -> dict | None:
     if not llm_config or llm_config.get("_disabled_after_error"):
         return None
     messages = [
@@ -922,6 +1141,8 @@ def llm_issue_summary(group: dict, llm_config: dict | None, seen: set[str], titl
         {"role": "assistant", "content": LLM_ISSUE_EXAMPLE_OUTPUT},
         {"role": "user", "content": LLM_ISSUE_EXAMPLE_INPUT_2},
         {"role": "assistant", "content": LLM_ISSUE_EXAMPLE_OUTPUT_2},
+        {"role": "user", "content": LLM_ISSUE_EXAMPLE_INPUT_3},
+        {"role": "assistant", "content": LLM_ISSUE_EXAMPLE_OUTPUT_3},
         {"role": "user", "content": build_llm_issue_prompt(group)},
     ]
     try:
@@ -931,12 +1152,12 @@ def llm_issue_summary(group: dict, llm_config: dict | None, seen: set[str], titl
         llm_config["_disabled_after_error"] = True
         return None
     try:
-        summary = parse_llm_issue_json(content, set(seen), titles)
+        summary = parse_llm_issue_json(content, group, title)
     except (json.JSONDecodeError, AttributeError, TypeError) as error:
         summary = None
         log(f"LLM 응답 해석 실패({type(error).__name__}): {group['customer']}")
     if summary is None:
-        log(f"LLM 응답에 제목 외 항목이 없거나 형식이 달라 상세내용 기반 출력 사용: {group['customer']}")
+        log(f"LLM 응답에 이번주/상태 내용이 없거나 형식이 달라 상세내용 기반 출력 사용: {group['customer']}")
     return summary
 
 
@@ -1314,19 +1535,14 @@ def write_issue_rows(
     for group in grouped_issue_records(issue_records):
         title, raw_titles = issue_group_title(group["records"])
         seen = {normalize_issue_key(value) for value in [title, *raw_titles]}
-        summary = llm_issue_summary(group, llm_config, seen, [title, *raw_titles])
-        if summary is not None:
-            title = summary["title"] or title
-            items = summary["items"]
-        else:
-            items = local_issue_items(group["records"], seen, [title, *raw_titles])
+        summary = llm_issue_summary(group, llm_config, title)
+        if summary is None:
+            summary = local_issue_summary(group, title, seen, [title, *raw_titles])
             if llm_config and llm_config.get("_disabled_after_error"):
                 log(f"LLM 실패 후 상세내용 기반 출력 사용: {group['customer']} ({', '.join(group['engineers'])})")
-        output_lines.append((issue_header_text(group), True, False))
-        output_lines.append((f"{ISSUE_TITLE_PREFIX}{title}", False, False))
-        for level, text in items:
-            prefix = ISSUE_SUBITEM_PREFIX if level else ISSUE_ITEM_PREFIX
-            output_lines.append((f"{prefix}{text}", False, True))
+        output_lines.append((issue_header_text(group, summary), True, False))
+        for line in issue_field_lines(summary):
+            output_lines.append((line, False, True))
         output_lines.append(("", False, False))
 
     tail_snapshot = snapshot_tail(ws, section3_row)
