@@ -92,7 +92,20 @@ async function clickByText(page, label, description = label) {
   await locator.click({ timeout: ACTION_TIMEOUT_MS });
 }
 
+async function acceptStaySignedInPrompt(page) {
+  // Microsoft SSO "로그인 상태를 유지하시겠습니까?" page: the account is already signed in, just confirm.
+  const button = page.locator("#idSIButton9");
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const prompt = page.getByText(/로그인 상태를 유지하시겠습니까|Stay signed in\?/);
+    if (!(await prompt.first().isVisible({ timeout: 5000 }).catch(() => false))) return;
+    log("SSO 로그인 상태 유지 확인 창: 예 클릭");
+    await button.click({ timeout: ACTION_TIMEOUT_MS }).catch(() => {});
+    await page.waitForLoadState("domcontentloaded").catch(() => {});
+  }
+}
+
 async function waitUntilMainMenuVisible(page) {
+  await acceptStaySignedInPrompt(page);
   try {
     await page.getByText("통계", { exact: true }).waitFor({ timeout: ACTION_TIMEOUT_MS });
     return;
@@ -107,7 +120,14 @@ async function waitUntilMainMenuVisible(page) {
 
 async function gotoWeeklyReportPage(page) {
   log("메인 페이지 접속");
-  await page.goto(ROCKPAPER_URL, { waitUntil: "domcontentloaded", timeout: 60 * 1000 });
+  try {
+    await page.goto(ROCKPAPER_URL, { waitUntil: "domcontentloaded", timeout: 60 * 1000 });
+  } catch (error) {
+    // SSO redirects can abort the first navigation; the redirected page keeps loading.
+    if (!/ERR_ABORTED/.test(String(error && error.message))) throw error;
+    log("메인 페이지 이동이 SSO 리다이렉트로 중단됨. 이어서 로그인 상태를 확인합니다.");
+    await page.waitForLoadState("domcontentloaded").catch(() => {});
+  }
   await waitUntilMainMenuVisible(page);
 
   log("좌측 메뉴: 통계 클릭");
