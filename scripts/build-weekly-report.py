@@ -30,16 +30,20 @@ ISSUE_ROW_WRAP_UNITS = 190
 ISSUE_ROW_BASE_HEIGHT = 18
 ISSUE_ROW_MAX_HEIGHT = 240
 ISSUE_HIGHLIGHT_COLOR = "FFFF0000"
-# 주간 주요 이슈 출력 형식 (2026-12 부서장 주간보고 작성 가이드 기준)
-#   고객사 지원 업무 - 핵심 진행 현황 (엔지니어 / 12/2, 12/3)     (검은색)
-#      - 이번주 : 금주 수행 업무 및 주요 결과                     (빨간색)
-#      - 상태 : 누적 진행 현황, 주요 문제, 조치 결과 및 리스크
-#      - 향후 계획 : 잔여 업무, 조치 담당 및 목표 일정
-#      - 요청 : 부서장의 의사결정 및 지원 필요 사항
-# 향후 계획과 요청이 모두 없으면 '- 향후 계획 및 요청 : 없음' 한 줄로 쓴다.
-ISSUE_FIELD_PREFIX = "     - "
-ISSUE_FIELDS = [("this_week", "이번주"), ("status", "상태"), ("plan", "향후 계획"), ("request", "요청")]
-ISSUE_NONE_TEXT = "없음"
+# 한 행에 쓸 최대 폭(한글 1자=2, 영문·공백=1). 최종 제출본 기준 약 150 → 여유를 두고 140.
+ISSUE_LINE_MAX_UNITS = 140
+ISSUE_CONTINUATION_INDENT = " " * 16
+# 주간 주요 이슈 출력 형식 (2026-12 부서장 가이드 + 팀 제출본 형식)
+#   - 고객사 (엔지니어) - 12/2, 12/3                 (검은색)
+#     락페이퍼 지원내용 제목 요약                      (검은색, 2칸 들여쓰기)
+#                 · 지원내용 : 금주 수행 업무 및 주요 결과      (빨간색, 14칸 + '· ')
+#                 · 상태 : 누적 진행 현황, 주요 문제, 조치 결과 및 리스크
+#                 · 향후 계획 : 잔여 업무, 담당, 목표 일정    (원문에 있을 때만)
+#                 · 요청 : 부서장 의사결정·지원 필요 사항     (원문에 있을 때만)
+#                   (긴 줄은 다음 행으로 넘기고 16칸 들여쓰기)
+ISSUE_TITLE_PREFIX = "  "
+ISSUE_FIELD_PREFIX = " " * 14 + "· "
+ISSUE_FIELDS = [("this_week", "지원내용"), ("status", "상태"), ("plan", "향후 계획"), ("request", "요청")]
 ISSUE_STATUS_DEFAULT = "특이사항 없음"
 ISSUE_DISPATCH_DATE_TEXT = "상주지원"
 SKIPPED_DETAIL_SECTIONS = {"구성"}
@@ -295,6 +299,7 @@ def build_blank_report(template_path: Path):
     for sheet_name in list(wb.sheetnames):
         if sheet_name not in KEEP_SHEETS:
             del wb[sheet_name]
+    remove_external_references(wb)
     ws = wb["DS-2팀"]
     ws["A4"] = '= "보고일자 " & TEXT(NOW(), "yyyy-mm-dd")'
     ws["A4"].number_format = "General"
@@ -303,6 +308,24 @@ def build_blank_report(template_path: Path):
     normalize_section_title_numbers(ws)
     clear_whitespace_values(ws)
     return wb
+
+
+def remove_external_references(wb) -> None:
+    """Drop links to other workbooks and names left broken by the deleted sheets.
+
+    The template carries external links and defined names used only by other teams'
+    sheets; kept as-is, Excel reports the file as damaged and repairs externalLink*.xml.
+    """
+    wb._external_links = []
+    for name, defined in list(wb.defined_names.items()):
+        text = str(defined.attr_text or "")
+        if "#REF!" in text or re.search(r"\[\d+\]", text):
+            del wb.defined_names[name]
+    for ws in wb.worksheets:
+        for name, defined in list(ws.defined_names.items()):
+            text = str(defined.attr_text or "")
+            if "#REF!" in text or re.search(r"\[\d+\]", text):
+                del ws.defined_names[name]
 
 
 def set_sheet_zoom(ws, zoom: int = 100) -> None:
@@ -725,36 +748,95 @@ def issue_group_date_text(group: dict) -> str:
     return ", ".join(f"{date.month}/{date.day}" for date in dates)
 
 
-def issue_header_text(group: dict, summary: dict) -> str:
-    """'고객사 지원 업무 - 핵심 진행 현황 (엔지니어 / 날짜)'"""
+def issue_header_text(group: dict) -> str:
+    """'- 고객사 (엔지니어1, 엔지니어2) - 12/2, 12/3'"""
     engineers = ", ".join(group["engineers"])
     date_text = issue_group_date_text(group)
-    meta = f"{engineers} / {date_text}" if date_text else engineers
-    headline = summary.get("headline") or ""
-    text = f"{summary['title']} - {headline}" if headline else summary["title"]
-    return f"{text} ({meta})"
+    suffix = f" - {date_text}" if date_text else ""
+    return f"- {group['customer']} ({engineers}){suffix}"
 
 
-def issue_field_lines(summary: dict) -> list[str]:
+def issue_field_lines(summary: dict, title: str) -> list[str]:
+    """지원내용·상태는 항상, 향후 계획·요청은 내용이 있을 때만 쓴다."""
     def value(key: str) -> str:
         text = str(summary.get(key) or "").strip()
-        return "" if text.upper() in NA_VALUES else text
+        return "" if text.upper() in NA_VALUES or text.rstrip(".") in {"없음", "해당 없음"} else text
 
     lines = [
-        f"{ISSUE_FIELD_PREFIX}이번주 : {value('this_week') or summary['title']}",
+        f"{ISSUE_FIELD_PREFIX}지원내용 : {value('this_week') or title}",
         f"{ISSUE_FIELD_PREFIX}상태 : {value('status') or ISSUE_STATUS_DEFAULT}",
     ]
-    plan, request = value("plan"), value("request")
-    if not plan and not request:
-        lines.append(f"{ISSUE_FIELD_PREFIX}향후 계획 및 요청 : {ISSUE_NONE_TEXT}")
-    else:
-        lines.append(f"{ISSUE_FIELD_PREFIX}향후 계획 : {plan or ISSUE_NONE_TEXT}")
-        lines.append(f"{ISSUE_FIELD_PREFIX}요청 : {request or ISSUE_NONE_TEXT}")
+    if value("plan"):
+        lines.append(f"{ISSUE_FIELD_PREFIX}향후 계획 : {value('plan')}")
+    if value("request"):
+        lines.append(f"{ISSUE_FIELD_PREFIX}요청 : {value('request')}")
     return lines
 
 
 def issue_text_units(text: str) -> int:
     return sum(2 if ord(char) > 127 else 1 for char in str(text or ""))
+
+
+def split_to_units(text: str, max_units: int) -> list[str]:
+    """Split text at spaces so each piece fits max_units (a single long word is cut)."""
+    pieces, current = [], ""
+    for word in text.split(" "):
+        candidate = f"{current} {word}" if current else word
+        if issue_text_units(candidate) <= max_units:
+            current = candidate
+            continue
+        if current:
+            pieces.append(current)
+        while issue_text_units(word) > max_units:
+            cut = len(word)
+            while cut > 1 and issue_text_units(word[:cut]) > max_units:
+                cut -= 1
+            pieces.append(word[:cut])
+            word = word[cut:]
+        current = word
+    if current:
+        pieces.append(current)
+    # Avoid a tiny last piece such as '중)': move words from the previous piece down.
+    while len(pieces) > 1 and issue_text_units(pieces[-1]) < 16 and " " in pieces[-2]:
+        head, _, last_word = pieces[-2].rpartition(" ")
+        pieces[-2], pieces[-1] = head, f"{last_word} {pieces[-1]}"
+    return pieces
+
+
+def wrap_issue_line(text: str, max_units: int = ISSUE_LINE_MAX_UNITS) -> list[str]:
+    """Break a long issue line into several rows instead of one very wide row.
+
+    Sentences ('. ') are packed greedily; the first row keeps its '· 상태 : ' head and the
+    following rows are indented under the text.
+    """
+    if issue_text_units(text) <= max_units:
+        return [text]
+    match = re.match(r"^(\s*(?:[·.\-ㄴ]\s*)?(?:[^:：]{1,15}[:：]\s)?)", text)
+    head = match.group(1) if match else ""
+    body = text[len(head):]
+    sentences = [part for part in re.split(r"(?<=[^\d])\.\s+", body) if part]
+    rows: list[str] = []
+    current = head
+    current_has_text = False
+    for sentence in sentences:
+        joiner = ". " if current_has_text else ""
+        candidate = f"{current}{joiner}{sentence}"
+        if issue_text_units(candidate) <= max_units:
+            current, current_has_text = candidate, True
+            continue
+        if current_has_text:
+            rows.append(current)
+            current, current_has_text = ISSUE_CONTINUATION_INDENT, False
+        # Later pieces go after the continuation indent, so size every piece for the narrower row.
+        room = min(max_units - issue_text_units(current), max_units - issue_text_units(ISSUE_CONTINUATION_INDENT))
+        pieces = split_to_units(sentence, room) if issue_text_units(sentence) > room else [sentence]
+        for piece in pieces[:-1]:
+            rows.append(f"{current}{piece}")
+            current = ISSUE_CONTINUATION_INDENT
+        current, current_has_text = f"{current}{pieces[-1]}", True
+    if current_has_text:
+        rows.append(current)
+    return rows
 
 
 def estimate_issue_row_height(text: str) -> float:
@@ -894,7 +976,7 @@ def title_words_not_in_source(title: str, source_text: str) -> list[str]:
 PLANNED_SENTENCE_PATTERN = re.compile(r"(예정|예정임|계획)$")
 NO_ISSUE_SENTENCE_PATTERN = re.compile(r"^(특이\s*사항|이슈)\s*없음$")
 STATUS_PROBLEM_PATTERN = re.compile(
-    r"미\s*출력|미완료|불가|실패|취소|캔슬|연기|지연|중단|장애|오류|에러|리스크|가능성|필요|대기|않|못"
+    r"미\s*출력|미완료|불가|실패|취소|캔슬|연기|지연|중단|장애|오류|에러|리스크|가능성|필요|대기|않|못|문제|끊|이슈|복원|복구"
 )
 
 
@@ -914,6 +996,19 @@ def tidy_issue_summary_fields(summary: dict) -> None:
                 kept.append(sentence)
         summary[key] = ". ".join(kept)
     summary["plan"] = ". ".join(plan)
+
+    # Drop a sentence that repeats an earlier one in the same field ('오픈 이행 예정' / '오픈 예정').
+    for key in ("this_week", "status", "plan", "request"):
+        kept = []
+        for sentence in sentences(summary.get(key)):
+            sentence_key = compact_title_key(re.sub(r"(예정|계획|수행|진행|이행)", "", sentence))
+            if any(
+                difflib.SequenceMatcher(None, sentence_key, compact_title_key(re.sub(r"(예정|계획|수행|진행|이행)", "", other))).ratio() >= 0.85
+                for other in kept
+            ):
+                continue
+            kept.append(sentence)
+        summary[key] = ". ".join(kept)
 
     status = sentences(summary.get("status"))
     others = [sentence for sentence in status if not NO_ISSUE_SENTENCE_PATTERN.match(sentence)]
@@ -1540,11 +1635,23 @@ def write_issue_rows(
             summary = local_issue_summary(group, title, seen, [title, *raw_titles])
             if llm_config and llm_config.get("_disabled_after_error"):
                 log(f"LLM 실패 후 상세내용 기반 출력 사용: {group['customer']} ({', '.join(group['engineers'])})")
-        output_lines.append((issue_header_text(group, summary), True, False))
-        for line in issue_field_lines(summary):
+        output_lines.append((issue_header_text(group), True, False))
+        output_lines.append((f"{ISSUE_TITLE_PREFIX}{title}", False, False))
+        for line in issue_field_lines(summary, title):
             output_lines.append((line, False, True))
         output_lines.append(("", False, False))
 
+    render_issue_lines(ws, section2_row, section3_row, output_lines)
+
+
+def render_issue_lines(ws, section2_row: int, section3_row: int, output_lines: list[tuple[str, bool, bool]]) -> None:
+    """Write (text, is_header, is_highlight) lines into section 2, one row each; long lines wrap into extra rows."""
+    first_content_row = section2_row + 1
+    output_lines = [
+        (piece, is_header, is_highlight)
+        for text, is_header, is_highlight in output_lines
+        for piece in (wrap_issue_line(text) if text else [text])
+    ]
     tail_snapshot = snapshot_tail(ws, section3_row)
     section3_row = resize_section_rows(ws, section3_row, first_content_row, len(output_lines))
     restore_tail(ws, section3_row, tail_snapshot)

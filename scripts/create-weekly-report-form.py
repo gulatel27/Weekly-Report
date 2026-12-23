@@ -59,6 +59,24 @@ def clear_whitespace_values(ws) -> None:
                 cell.value = None
 
 
+def remove_external_references(wb) -> None:
+    """Drop links to other workbooks and names left broken by the deleted sheets.
+
+    The template carries external links and defined names used only by other teams'
+    sheets; kept as-is, Excel reports the file as damaged and repairs externalLink*.xml.
+    """
+    wb._external_links = []
+    for name, defined in list(wb.defined_names.items()):
+        text = str(defined.attr_text or "")
+        if "#REF!" in text or re.search(r"\[\d+\]", text):
+            del wb.defined_names[name]
+    for ws in wb.worksheets:
+        for name, defined in list(ws.defined_names.items()):
+            text = str(defined.attr_text or "")
+            if "#REF!" in text or re.search(r"\[\d+\]", text):
+                del ws.defined_names[name]
+
+
 def set_sheet_zoom(ws, zoom: int = 100) -> None:
     ws.sheet_view.zoomScale = zoom
     ws.sheet_view.zoomScaleNormal = zoom
@@ -190,6 +208,7 @@ def build_form(template_path: Path, output_path: Path) -> Path:
     for sheet_name in list(wb.sheetnames):
         if sheet_name not in KEEP_SHEETS:
             del wb[sheet_name]
+    remove_external_references(wb)
 
     for sheet_name in KEEP_SHEETS:
         wb[sheet_name]["A4"] = '= "보고일자 " & TEXT(NOW(), "yyyy-mm-dd")'
